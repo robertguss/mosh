@@ -4,7 +4,7 @@
 ## 3. deterministically folds old `TurnEvent` spans via 0-LLM `Context.Folio` (preserving taint).
 ## 4. Executes provider streaming turn -> dispatches surgical tools -> persists events atomically.
 module Runner.Loop
-expose LoopState(..), init_state, maybe_fold_folio, run_step
+expose LoopState(..), init_state, rehydrate_state, maybe_fold_folio, run_step, run_until_paused
 use Command
 use Context.CachePhysics{CacheGateVerdict, PrefixAnchor}
 use Context.Folio
@@ -59,6 +59,62 @@ fn init_state(
     total_usage: empty_usage(),
     spent_usd: 0.to_decimal,
     folded_up_to_seq: 0
+  )
+end
+
+## Rehydrates `LoopState` from durable MoDB session metadata, `mosh_messages`, `mosh_turns`, and folios.
+fn rehydrate_state(db: Db, session_id: Text, system_prompt: Text) : Result(LoopState, Text)
+  sess = case Sessions.get_session(db, session_id)
+    Error(se): return Error(Sessions.to_text(se))
+    Ok(None): return Error("session '#{session_id}' not found")
+    Ok(Some(s)): s
+  end
+  msg_recs = case Sessions.list_messages(db, session_id)
+    Error(se): return Error(Sessions.to_text(se))
+    Ok(recs): recs
+  end
+  events = case Sessions.list_turn_events(db, session_id)
+    Error(se): return Error(Sessions.to_text(se))
+    Ok(evs): evs
+  end
+  folios = case Sessions.list_folios(db, session_id)
+    Error(se): return Error(Sessions.to_text(se))
+    Ok(fs): fs
+  end
+
+  var max_ev_seq = 0
+  for ev in events
+    if ev.seq > max_ev_seq
+      max_ev_seq = ev.seq
+    end
+  end
+  var max_folio_seq = 0
+  for f in folios
+    if f.span_end_seq > max_folio_seq
+      max_folio_seq = f.span_end_seq
+    end
+  end
+
+  schemas_txt = Tools.tool_schemas_canonical_text()
+  total_usage = TokenUsage(
+    input_tokens: sess.total_input_tokens,
+    output_tokens: sess.total_output_tokens,
+    cache_read_tokens: sess.total_cache_read_tokens,
+    cache_write_tokens: sess.total_cache_write_tokens
+  )
+  Ok(
+    LoopState(
+      session_id: session_id,
+      config: sess.config,
+      system_prompt: system_prompt,
+      anchor: CachePhysics.anchor_prefix(system_prompt, schemas_txt),
+      messages: msg_recs.map(fn(r) r.msg end),
+      seen_governance: [],
+      next_seq: max_ev_seq + 1,
+      total_usage: total_usage,
+      spent_usd: sess.total_cost_usd,
+      folded_up_to_seq: max_folio_seq
+    )
   )
 end
 
@@ -137,6 +193,7 @@ fn run_step(
   end
 
   var st = st0
+  var step_msgs = []
   var claimed_id = None
   case Inbox.claim_next_prioritized(db, st.session_id, now)
     Ok(pair):
@@ -148,16 +205,16 @@ fn run_step(
             Steer: "[STEER from #{item.sender}] "
             Queue: ""
           end
-          st.messages = st.messages.append(
-            TurnMessage(
-              role: User,
-              text: "#{prefix}#{item.body}",
-              tool_calls: [],
-              tool_result: None,
-              tainted?: false,
-              cache_control: None
-            )
+          user_msg = TurnMessage(
+            role: User,
+            text: "#{prefix}#{item.body}",
+            tool_calls: [],
+            tool_result: None,
+            tainted?: false,
+            cache_control: None
           )
+          st.messages = st.messages.append(user_msg)
+          step_msgs = step_msgs.append(user_msg)
         None: Unit
       end
     Error(_): Unit
@@ -213,6 +270,7 @@ fn run_step(
         cache_control: None
       )
       st.messages = st.messages.append(assistant_msg)
+      step_msgs = step_msgs.append(assistant_msg)
 
       case claimed_id
         Some(cid):
@@ -224,6 +282,10 @@ fn run_step(
       end
 
       if reply.tool_calls.empty?
+        case Sessions.append_messages(db, st.session_id, step_msgs, now)
+          Ok(d_m): db = d_m
+          Error(_): Unit
+        end
         case Sessions.update_session_usage(
           db,
           st.session_id,
@@ -289,6 +351,11 @@ fn run_step(
       end
 
       st.messages = append_all_msgs(st.messages, tool_results)
+      to_save = append_all_msgs(step_msgs, tool_results)
+      case Sessions.append_messages(db, st.session_id, to_save, now)
+        Ok(d_m): db = d_m
+        Error(_): Unit
+      end
       case Sessions.update_session_usage(
         db,
         st.session_id,
@@ -307,4 +374,38 @@ fn run_step(
       end
       (db, st, Continued(tool_count: reply.tool_calls.size, usage: reply.usage, cost: reply.cost))
   end
+end
+
+## Executes consecutive bounded turn steps (`Continued`) up to `max_steps` until
+## `Finished`, `StoppedBudget`, `BlockedSecurity`, `PausedDiscovery`, or `FailedStep`.
+fn run_until_paused(
+  db0: Db,
+  st0: LoopState,
+  net: Network,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  max_steps: Int,
+  now: Time
+) : (Db, LoopState, AgentStepOutcome)
+  var db = db0
+  var st = st0
+  var step = 0
+  var last_outcome = FailedStep(reason: "max_steps <= 0")
+  while step < max_steps
+    (d1, s1, out) = run_step(db, st, net, files, cmd, vault, false, now)
+    db = d1
+    st = s1
+    last_outcome = out
+    step += 1
+    case out
+      Continued(tool_count: _, usage: _, cost: _): Unit
+      Finished(reply: _, usage: _, cost: _): return (db, st, out)
+      StoppedBudget(spent_usd: _, limit_usd: _): return (db, st, out)
+      BlockedSecurity(reason: _): return (db, st, out)
+      PausedDiscovery(new_files: _): return (db, st, out)
+      FailedStep(reason: _): return (db, st, out)
+    end
+  end
+  (db, st, last_outcome)
 end

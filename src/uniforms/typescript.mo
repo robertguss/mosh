@@ -1,12 +1,12 @@
 ## TypeScript Adaptive Language Uniform.
 module Uniforms.Typescript
-expose detect_ts_uniform
+expose detect_ts_uniform, detect_ts_uniform_ro
 use Types{UniformSpec}
 
-fn detect_ts_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
-  has_ts = files.exists?("package.json") or
-    files.exists?("tsconfig.json") or
-    files.exists?("web/frontend/package.json")
+fn detect_ts_uniform_ro(rf: ReadFiles, lsp_ready?: Bool) : Option(UniformSpec)
+  has_ts = rf.exists?("package.json") or
+    rf.exists?("tsconfig.json") or
+    rf.exists?("web/frontend/package.json")
   if not has_ts
     return None
   end
@@ -24,4 +24,8 @@ fn detect_ts_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
       arvo_detected?: false
     )
   )
+end
+
+fn detect_ts_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
+  detect_ts_uniform_ro(files.read_only, lsp_ready?)
 end

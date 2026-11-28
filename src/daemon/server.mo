@@ -11,6 +11,7 @@ session_events,
 session_stream,
 post_inbox,
 orient,
+run_index,
 list_worlds,
 land_world,
 drop_world,
@@ -22,11 +23,14 @@ use Json
 use Modb.Ledger
 use Modb.Table
 use Modb.World
+use Recon.Crawler
+use Recon.Graph
 use Recon.Orient
 use Runner.Inbox
 use Store.Schema
 use Store.Sessions
 use Types{InboxKind, ModelSpec, ProviderKind, SessionConfig, provider_from_text}
+use Uniforms.Registry
 use Worlds.Projection
 
 enum DaemonError
@@ -265,39 +269,7 @@ end
 
 ## `ReadFiles`-only GET `/api/orient`
 fn orient(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
-  var uniforms = []
-  if rf.exists?("mo.toml")
-    uniforms = uniforms.append(
-      Types.UniformSpec(
-        id: "mo",
-        language: "mo",
-        extensions: [".mo"],
-        format_cmd: ["mo", "format"],
-        check_cmd: ["mo", "check"],
-        test_cmd: ["mo", "test"],
-        lsp_program: "mo",
-        lsp_args: ["lsp"],
-        lsp_available?: true,
-        arvo_detected?: false
-      )
-    )
-  end
-  if rf.exists?("tui/Cargo.toml") or rf.exists?("Cargo.toml")
-    uniforms = uniforms.append(
-      Types.UniformSpec(
-        id: "rust",
-        language: "rust",
-        extensions: [".rs"],
-        format_cmd: ["cargo", "fmt"],
-        check_cmd: ["cargo", "clippy"],
-        test_cmd: ["cargo", "test"],
-        lsp_program: "rust-analyzer",
-        lsp_args: [],
-        lsp_available?: true,
-        arvo_detected?: false
-      )
-    )
-  end
+  uniforms = Registry.detect_uniforms_ro(rf, true)
   peek = if rf.exists?(Schema.state_file_path)
     db = try Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema()).map_error(
       fn(e) ApiStorageFailed(reason: e.to_text) end
@@ -307,6 +279,40 @@ fn orient(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
     "[PEEK ORIENTATION MAP]\nUniforms: #{uniforms.size}\nIndexed files: 0 (store uninitialized)"
   end
   Ok(Api.json_response(200, Json.Object({"peek": Json.String(peek)})))
+end
+
+## POST `/api/index` — runs `Recon.Crawler` + `Registry.detect_uniforms` and emits SSE update.
+fn run_index(req: Api.Request, files: Files, cmd: Command, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = case parse_req_json(req)
+    Ok(j): j
+    Error(_): Json.Object({})
+  end
+  raw_max = doc.int_at("max_files") or 500
+  max_files = if raw_max <= 0
+    500
+  else
+    raw_max
+  end
+  now = clock.now
+  db0 = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  (db1, report) = try Crawler.crawl_workspace(db0, files, cmd, max_files, now).map_error(
+    fn(e) ApiStorageFailed(reason: Graph.to_text(e)) end
+  )
+  uniforms = Registry.detect_uniforms(files, cmd)
+  peek = Orient.build_peek_map(db1, uniforms, 25)
+  report_json = report.to_json
+  payload = Json.Object({
+    "report": report_json,
+    "uniforms_count": Json.int(uniforms.size),
+    "peek": Json.String(peek)
+  })
+  res = Api.json_response(200, payload)
+  Ok(Api.with_sse_publish_json(res, "sessions", "mosh.recon.indexed", report_json))
 end
 
 ## `ReadFiles`-only GET `/api/worlds`

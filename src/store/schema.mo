@@ -7,6 +7,8 @@ schema,
 sessions_table,
 turns_table,
 turns_by_session_index,
+messages_table,
+messages_by_session_index,
 blobs_table,
 blobs_by_session_index,
 folios_table,
@@ -45,6 +47,7 @@ use Types{
   McpServerPin,
   OffloadedBlob,
   RlmSubQueryRec,
+  SessionMessageRec,
   SessionMeta,
   TestLinkRec,
   TurnEvent,
@@ -70,6 +73,14 @@ end
 
 fn turns_table() : Table(Text, TurnEvent)
   Table.text_key[TurnEvent]("mosh_turns").with_index(turns_by_session_index())
+end
+
+fn messages_by_session_index() : Index(Text, SessionMessageRec, Text)
+  Table.text_index[Text, SessionMessageRec]("mosh_messages_by_session", fn(m) m.session_id end)
+end
+
+fn messages_table() : Table(Text, SessionMessageRec)
+  Table.text_key[SessionMessageRec]("mosh_messages").with_index(messages_by_session_index())
 end
 
 fn blobs_by_session_index() : Index(Text, OffloadedBlob, Text)

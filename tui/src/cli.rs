@@ -48,7 +48,17 @@ pub enum Command {
         data_dir: String,
     },
     /// Fetch and print the compact Recon PEEK orientation map.
-    Orient,
+    Orient {
+        /// Re-index workspace files (`POST /api/index`) before printing PEEK map.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Run deterministic Recon-in-MoDB indexing across workspace sources.
+    Index {
+        /// Maximum indexable files to scan in one pass.
+        #[arg(long, default_value_t = 500)]
+        max_files: u32,
+    },
     /// List active speculative worlds and claims.
     Worlds,
     /// Check local runtime toolchain readiness (`mo`, LSPs, `.mosh/state.modb`).
@@ -83,5 +93,11 @@ mod tests {
 
         let doctor = CliArgs::parse_from(["mosh", "doctor"]);
         assert_eq!(doctor.command, Command::Doctor);
+
+        let idx = CliArgs::parse_from(["mosh", "index", "--max-files", "250"]);
+        assert_eq!(idx.command, Command::Index { max_files: 250 });
+
+        let ori = CliArgs::parse_from(["mosh", "orient", "--refresh"]);
+        assert_eq!(ori.command, Command::Orient { refresh: true });
     }
 }

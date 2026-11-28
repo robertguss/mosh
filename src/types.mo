@@ -34,6 +34,7 @@ ProjectionStrategy(..),
 WorldWorkspaceRec(..),
 ExtensionRec(..),
 RlmSubQueryRec(..),
+SessionMessageRec(..),
 provider_to_text,
 provider_from_text,
 trust_level_rank,
@@ -468,5 +469,13 @@ struct RlmSubQueryRec
   answer: Text
   cost_usd: Decimal
   tainted?: Bool
+  created_at: Time
+end
+
+## Persistent multi-turn conversation message stored in `mosh_messages`.
+struct SessionMessageRec
+  session_id: Text
+  seq: Int
+  msg: TurnMessage
   created_at: Time
 end

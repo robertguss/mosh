@@ -1,6 +1,9 @@
 //! Minimal pure-Rust HTTP/1.1 client for talking to local `mo serve` endpoints.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -28,16 +31,60 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnEventDto {
     /// Session identifier.
+    #[serde(default)]
     pub session_id: String,
     /// Event sequence number.
     pub seq: i64,
     /// Event kind (`edit`, `tool_call`, `tool_result`, `verify_pass`, `error`, ...).
+    #[serde(default)]
     pub kind: String,
     /// Short summary text.
+    #[serde(default)]
     pub summary: String,
     /// Untrusted taint status flag.
-    #[serde(default, rename = "tainted?")]
+    #[serde(default, rename = "tainted?", alias = "tainted")]
     pub tainted: bool,
+}
+
+/// Crawl summary counters returned inside `POST /api/index`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IndexReportDto {
+    /// Source files discovered by the crawler.
+    pub files_scanned: i64,
+    /// Files newly parsed and written to Recon-in-MoDB.
+    pub files_updated: i64,
+    /// Unchanged files skipped via SHA-256 delta cache.
+    pub files_skipped_unchanged: i64,
+    /// Symbols stored across updated files.
+    pub symbols_indexed: i64,
+    /// Call-graph edges stored across updated files.
+    pub edges_indexed: i64,
+    /// Test stem links created.
+    #[serde(default)]
+    pub test_links_created: i64,
+}
+
+/// Response payload returned by `POST /api/index`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IndexReply {
+    /// Structured crawler counters.
+    pub report: IndexReportDto,
+    /// Count of active Language Uniforms detected.
+    #[serde(default)]
+    pub uniforms_count: i64,
+    /// Updated Recon PEEK orientation map.
+    pub peek: String,
+}
+
+/// Message sent by background SSE streaming worker to the TUI event loop.
+#[derive(Debug, Clone)]
+pub enum StreamMessage {
+    /// Live SSE connection state (`true` when attached to stream).
+    Connected(bool),
+    /// Decoded WHATWG SSE frame.
+    Frame(SseFrame),
+    /// Non-blocking connection/retry status notice.
+    Status(String),
 }
 
 /// Inbox item DTO returned by `POST /api/sessions/:id/inbox`.
@@ -181,6 +228,13 @@ impl DaemonClient {
         Ok(rep.peek)
     }
 
+    /// Calls `POST /api/index` to crawl workspace sources and refresh Recon-in-MoDB.
+    pub fn trigger_index(&self, max_files: u32) -> Result<IndexReply, MoshError> {
+        let payload = serde_json::json!({ "max_files": max_files }).to_string();
+        let raw = self.request("POST", "/api/index", Some(&payload))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     /// Calls `GET /api/worlds`.
     pub fn list_worlds(&self) -> Result<Vec<WorldDto>, MoshError> {
         let body = self.request("GET", "/api/worlds", None)?;
@@ -246,31 +300,191 @@ impl DaemonClient {
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
+        let (status_ok, chunked) = read_sse_headers(&mut reader, None)?;
+        if !status_ok {
+            return Ok(Vec::new());
         }
         let mut dec = SseDecoder::new();
         let mut collected = Vec::new();
-        let mut chunk = String::new();
         loop {
-            chunk.clear();
-            match reader.read_line(&mut chunk) {
-                Ok(0) => break,
-                Ok(_) => collected.extend(dec.push_chunk(&chunk)),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
+            match read_sse_piece(&mut reader, chunked) {
+                Ok(None) => break,
+                Ok(Some(piece)) => collected.extend(dec.push_chunk(&piece)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     break;
                 }
                 Err(e) => return Err(MoshError::Io(e)),
             }
         }
         Ok(collected)
+    }
+
+    /// Streams live SSE frames continuously with `Last-Event-ID` reconnects until `stop` is set.
+    pub fn stream_sse_loop(
+        &self,
+        session_id: &str,
+        initial_last_event_id: Option<String>,
+        stop: &AtomicBool,
+        tx: &SyncSender<StreamMessage>,
+    ) {
+        let mut last_id = initial_last_event_id;
+        while !stop.load(Ordering::Relaxed) {
+            let mut stream = match self.connect() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.try_send(StreamMessage::Connected(false));
+                    let _ = tx.try_send(StreamMessage::Status(format!("SSE reconnect: {e}")));
+                    sleep_interruptible(stop, Duration::from_millis(300));
+                    continue;
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let id_hdr = match last_id.as_deref() {
+                Some(id) if !id.is_empty() => format!("Last-Event-ID: {id}\r\n"),
+                _ => String::new(),
+            };
+            let req = format!(
+                "GET /api/sessions/{session_id}/stream HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n{id_hdr}Connection: keep-alive\r\n\r\n",
+                self.host_port
+            );
+            if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+                let _ = tx.try_send(StreamMessage::Connected(false));
+                sleep_interruptible(stop, Duration::from_millis(250));
+                continue;
+            }
+
+            let mut reader = BufReader::new(stream);
+            let (status_ok, chunked) = match read_sse_headers(&mut reader, Some(stop)) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let _ = tx.try_send(StreamMessage::Connected(false));
+                    sleep_interruptible(stop, Duration::from_millis(300));
+                    continue;
+                }
+            };
+            if !status_ok {
+                let _ = tx.try_send(StreamMessage::Connected(false));
+                sleep_interruptible(stop, Duration::from_millis(300));
+                continue;
+            }
+
+            let _ = tx.try_send(StreamMessage::Connected(true));
+            let mut dec = SseDecoder::new();
+            while !stop.load(Ordering::Relaxed) {
+                match read_sse_piece(&mut reader, chunked) {
+                    Ok(None) => {
+                        let _ = tx.try_send(StreamMessage::Connected(false));
+                        break;
+                    }
+                    Ok(Some(piece)) => {
+                        for frame in dec.push_chunk(&piece) {
+                            let _ = tx.try_send(StreamMessage::Frame(frame));
+                        }
+                        if let Some(ref cur) = dec.last_event_id {
+                            last_id = Some(cur.clone());
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                    }
+                    Err(e) => {
+                        let _ = tx.try_send(StreamMessage::Connected(false));
+                        let _ = tx.try_send(StreamMessage::Status(format!("SSE read error: {e}")));
+                        break;
+                    }
+                }
+            }
+            if !stop.load(Ordering::Relaxed) {
+                sleep_interruptible(stop, Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn read_sse_headers(
+    reader: &mut BufReader<TcpStream>,
+    stop: Option<&AtomicBool>,
+) -> Result<(bool, bool), MoshError> {
+    let mut status_ok = false;
+    let mut chunked = false;
+    let mut first_line = true;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if first_line {
+                    status_ok = line.contains(" 200 ");
+                    first_line = false;
+                } else if line
+                    .to_ascii_lowercase()
+                    .contains("transfer-encoding: chunked")
+                {
+                    chunked = true;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Ok((false, false));
+                }
+            }
+            Err(e) => return Err(MoshError::Io(e)),
+        }
+    }
+    Ok((status_ok, chunked))
+}
+
+fn read_sse_piece(
+    reader: &mut BufReader<TcpStream>,
+    chunked: bool,
+) -> std::io::Result<Option<String>> {
+    if !chunked {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(line));
+    }
+
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        if hex.is_empty() {
+            continue;
+        }
+        let len = usize::from_str_radix(hex, 16).map_err(|_| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid SSE chunk size '{hex}'"),
+            )
+        })?;
+        if len == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+        return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+    }
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let step = Duration::from_millis(40);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total && !stop.load(Ordering::Relaxed) {
+        thread::sleep(step);
+        elapsed += step;
     }
 }
 
@@ -344,6 +558,96 @@ mod tests {
         let frames = client.poll_sse_frames("demo", Some("5")).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].id.as_deref(), Some("7"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn trigger_index_and_chunked_sse_loop_reconnects_with_last_event_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. POST /api/index (drain headers + JSON body cleanly so drop(s0) sends FIN, not RST)
+            let (mut s0, _) = listener.accept().unwrap();
+            let mut req0 = Vec::new();
+            let mut tmp = [0u8; 2048];
+            loop {
+                let n = s0.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req0.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&req0);
+                if text.contains("\r\n\r\n") && text.contains('}') {
+                    break;
+                }
+            }
+            let req0_str = String::from_utf8_lossy(&req0);
+            assert!(req0_str.starts_with("POST /api/index"));
+            let idx_body = r#"{"report":{"files_scanned":4,"files_updated":4,"files_skipped_unchanged":0,"symbols_indexed":12,"edges_indexed":6,"test_links_created":1},"uniforms_count":4,"peek":"[PEEK]"}"#;
+            let resp0 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{idx_body}",
+                idx_body.len()
+            );
+            s0.write_all(resp0.as_bytes()).unwrap();
+            s0.flush().unwrap();
+            let _ = s0.shutdown(std::net::Shutdown::Write);
+            drop(s0);
+
+            // 2. First chunked SSE connection -> emits id 11 then closes
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf1 = [0u8; 2048];
+            let n1 = s1.read(&mut buf1).unwrap();
+            let req1 = String::from_utf8_lossy(&buf1[..n1]);
+            assert!(req1.contains("GET /api/sessions/demo/stream"));
+            let f1 = "id: 11\nevent: mosh.turn\ndata: {\"seq\":11,\"kind\":\"edit\",\"summary\":\"src/a.mo\",\"tainted\":false}\n\n";
+            let c1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{f1}\r\n0\r\n\r\n",
+                f1.len()
+            );
+            s1.write_all(c1.as_bytes()).unwrap();
+            drop(s1);
+
+            // 3. Reconnect must send Last-Event-ID: 11 and emit id 12
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut buf2 = [0u8; 2048];
+            let n2 = s2.read(&mut buf2).unwrap();
+            let req2 = String::from_utf8_lossy(&buf2[..n2]);
+            assert!(req2.contains("Last-Event-ID: 11"));
+            let f2 = "id: 12\nevent: mosh.recon.indexed\ndata: {}\n\n";
+            let c2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{f2}\r\n0\r\n\r\n",
+                f2.len()
+            );
+            s2.write_all(c2.as_bytes()).unwrap();
+            drop(s2);
+        });
+
+        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let idx = client.trigger_index(500).unwrap();
+        assert_eq!(idx.report.files_updated, 4);
+        assert_eq!(idx.uniforms_count, 4);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let stop = AtomicBool::new(false);
+        let c_clone = client.clone();
+        let s_clone = &stop;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                c_clone.stream_sse_loop("demo", None, s_clone, &tx);
+            });
+            let mut frames = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline && frames.len() < 2 {
+                if let Ok(StreamMessage::Frame(f)) = rx.recv_timeout(Duration::from_millis(100)) {
+                    frames.push(f);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].id.as_deref(), Some("11"));
+            assert_eq!(frames[1].id.as_deref(), Some("12"));
+        });
         server.join().unwrap();
     }
 }

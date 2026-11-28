@@ -7,10 +7,37 @@ interface SessionMeta {
   turn_count?: number;
 }
 
+interface TurnEventRec {
+  session_id: string;
+  seq: number;
+  kind: string;
+  summary: string;
+  tainted?: boolean;
+  "tainted?"?: boolean;
+}
+
 interface WorldRec {
   world_id: string;
   workspace_path: string;
   status: string;
+}
+
+interface MemoryHit {
+  id: string;
+  title: string;
+  kind: string;
+  content?: string;
+  "drifted?"?: boolean;
+  drifted?: boolean;
+}
+
+interface CrawlReport {
+  files_scanned: number;
+  files_updated: number;
+  files_skipped_unchanged: number;
+  symbols_indexed: number;
+  edges_indexed: number;
+  test_links_created?: number;
 }
 
 interface InertiaPayload {
@@ -20,7 +47,7 @@ interface InertiaPayload {
     sessions?: SessionMeta[];
     peek?: string;
     worlds?: WorldRec[];
-    memories?: Array<{ id: string; title: string; kind: string; drifted?: boolean }>;
+    memories?: MemoryHit[];
   };
 }
 
@@ -44,31 +71,116 @@ export function App(): React.ReactElement {
         ? "worlds"
         : "sessions",
   );
-  const [sessions] = useState<SessionMeta[]>(initial.props?.sessions ?? []);
+  const [sessions, setSessions] = useState<SessionMeta[]>(initial.props?.sessions ?? []);
+  const [activeSessionId, setActiveSessionId] = useState<string>(
+    initial.props?.sessions?.[0]?.id ?? "default",
+  );
+  const [events, setEvents] = useState<TurnEventRec[]>([]);
+  const [sseLive, setSseLive] = useState(false);
   const [peek, setPeek] = useState<string>(initial.props?.peek ?? "[PEEK ORIENTATION MAP]");
   const [worlds, setWorlds] = useState<WorldRec[]>(initial.props?.worlds ?? []);
+  const [memories, setMemories] = useState<MemoryHit[]>(initial.props?.memories ?? []);
+  const [memoryQuery, setMemoryQuery] = useState("");
+  const [indexing, setIndexing] = useState(false);
+  const [crawlSummary, setCrawlSummary] = useState("");
   const [steerBody, setSteerBody] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
 
+  async function refreshOrient(): Promise<void> {
+    try {
+      const r = await fetch("/api/orient");
+      if (!r.ok) return;
+      const d = (await r.json()) as { peek?: string };
+      if (d.peek) setPeek(d.peek);
+    } catch {
+      // Ignore transient daemon poll error
+    }
+  }
+
+  async function refreshWorlds(): Promise<void> {
+    try {
+      const r = await fetch("/api/worlds");
+      if (!r.ok) return;
+      const d = (await r.json()) as { worlds?: WorldRec[] };
+      if (d.worlds) setWorlds(d.worlds);
+    } catch {
+      // Ignore transient daemon poll error
+    }
+  }
+
+  async function refreshSessionsAndEvents(sid: string): Promise<void> {
+    try {
+      const rs = await fetch("/api/sessions");
+      if (rs.ok) {
+        const ds = (await rs.json()) as { sessions?: SessionMeta[] };
+        if (ds.sessions) {
+          setSessions(ds.sessions);
+          if (ds.sessions.length > 0 && !ds.sessions.some((s) => s.id === sid)) {
+            setActiveSessionId(ds.sessions[0].id);
+          }
+        }
+      }
+      const re = await fetch(`/api/sessions/${encodeURIComponent(sid)}/events`);
+      if (re.ok) {
+        const de = (await re.json()) as { events?: TurnEventRec[] };
+        if (de.events) setEvents(de.events);
+      }
+    } catch {
+      // Ignore transient daemon poll error
+    }
+  }
+
   useEffect(() => {
-    void fetch("/api/orient")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: { peek?: string } | null) => {
-        if (d?.peek) setPeek(d.peek);
-      })
-      .catch(() => {});
-    void fetch("/api/worlds")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: { worlds?: WorldRec[] } | null) => {
-        if (d?.worlds) setWorlds(d.worlds);
-      })
-      .catch(() => {});
-  }, []);
+    void refreshOrient();
+    void refreshWorlds();
+    void refreshSessionsAndEvents(activeSessionId);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource(
+      `/api/sessions/${encodeURIComponent(activeSessionId)}/stream`,
+    );
+    es.onopen = () => setSseLive(true);
+    es.onerror = () => setSseLive(false);
+
+    const onTurn = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as TurnEventRec;
+        setEvents((prev) =>
+          prev.some((p) => p.seq === parsed.seq) ? prev : [...prev, parsed],
+        );
+      } catch {
+        // Ignore non-JSON heartbeat
+      }
+    };
+    const onIndexed = () => {
+      void refreshOrient();
+      setStatusMsg("Live SSE: Recon index refreshed");
+    };
+    const onWorld = () => {
+      void refreshWorlds();
+      setStatusMsg("Live SSE: Speculative worlds updated");
+    };
+    const onInbox = () => {
+      setStatusMsg("Live SSE: Inbox message queued");
+    };
+
+    es.addEventListener("mosh.turn", onTurn as EventListener);
+    es.addEventListener("mosh.recon.indexed", onIndexed);
+    es.addEventListener("mosh.world.landed", onWorld);
+    es.addEventListener("mosh.world.dropped", onWorld);
+    es.addEventListener("mosh.inbox", onInbox);
+    return () => {
+      es.close();
+      setSseLive(false);
+    };
+  }, [activeSessionId]);
 
   async function submitSteer(e: React.FormEvent): Promise<void> {
     e.preventDefault();
-    const target = sessions[0]?.id ?? "default";
     if (!steerBody.trim()) return;
+    const target = activeSessionId || "default";
     const res = await fetch(`/api/sessions/${encodeURIComponent(target)}/inbox`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -78,21 +190,85 @@ export function App(): React.ReactElement {
     if (res.ok) setSteerBody("");
   }
 
+  async function triggerIndex(): Promise<void> {
+    setIndexing(true);
+    setCrawlSummary("");
+    try {
+      const res = await fetch("/api/index", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ max_files: 500 }),
+      });
+      if (!res.ok) {
+        setStatusMsg(`Index failed HTTP ${res.status}`);
+        return;
+      }
+      const data = (await res.json()) as {
+        report?: CrawlReport;
+        uniforms_count?: number;
+        peek?: string;
+      };
+      if (data.peek) setPeek(data.peek);
+      if (data.report) {
+        setCrawlSummary(
+          `Scanned ${data.report.files_scanned} | Updated ${data.report.files_updated} | Skipped ${data.report.files_skipped_unchanged} | Symbols ${data.report.symbols_indexed} | Edges ${data.report.edges_indexed} | Uniforms ${data.uniforms_count ?? 0}`,
+        );
+      }
+    } finally {
+      setIndexing(false);
+    }
+  }
+
+  async function searchMemories(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    const res = await fetch(`/app/search?q=${encodeURIComponent(memoryQuery.trim())}`);
+    if (!res.ok) {
+      setStatusMsg(`Memory search failed HTTP ${res.status}`);
+      return;
+    }
+    const data = (await res.json()) as { results?: MemoryHit[] };
+    setMemories(data.results ?? []);
+  }
+
+  async function actOnWorld(worldId: string, action: "land" | "drop"): Promise<void> {
+    const res = await fetch(`/api/worlds/${encodeURIComponent(worldId)}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ principal: "owner", reason: `web ${action}` }),
+    });
+    setStatusMsg(
+      res.ok ? `World ${worldId} -> ${action}ed` : `World ${action} HTTP ${res.status}`,
+    );
+    await refreshWorlds();
+  }
+
   return (
     <div className="shell">
       <header className="nav">
         <div>
           <strong>MOSH</strong>{" "}
-          <span className="badge ok">{initial.props?.viewer ?? "owner@local"}</span>
+          <span className="badge ok">{initial.props?.viewer ?? "owner@local"}</span>{" "}
+          <span className={`badge ${sseLive ? "ok" : ""}`}>
+            {sseLive ? "SSE LIVE" : "SSE SYNC"}
+          </span>
         </div>
         <nav className="tabs">
-          <button className={`tab ${tab === "sessions" ? "active" : ""}`} onClick={() => setTab("sessions")}>
+          <button
+            className={`tab ${tab === "sessions" ? "active" : ""}`}
+            onClick={() => setTab("sessions")}
+          >
             Sessions
           </button>
-          <button className={`tab ${tab === "recon" ? "active" : ""}`} onClick={() => setTab("recon")}>
+          <button
+            className={`tab ${tab === "recon" ? "active" : ""}`}
+            onClick={() => setTab("recon")}
+          >
             Recon PEEK
           </button>
-          <button className={`tab ${tab === "worlds" ? "active" : ""}`} onClick={() => setTab("worlds")}>
+          <button
+            className={`tab ${tab === "worlds" ? "active" : ""}`}
+            onClick={() => setTab("worlds")}
+          >
             Worlds
           </button>
           <a className="tab" href="/app/backup">
@@ -110,13 +286,18 @@ export function App(): React.ReactElement {
             ) : (
               sessions.map((s) => (
                 <div key={s.id} style={{ marginBottom: 8 }}>
-                  <strong>{s.title}</strong> ({s.id}) — turns={s.turn_count ?? 0}, ${s.total_cost_usd ?? "0"}
+                  <button
+                    className={`tab ${s.id === activeSessionId ? "active" : ""}`}
+                    onClick={() => setActiveSessionId(s.id)}
+                  >
+                    {s.title} ({s.id}) — turns={s.turn_count ?? 0}, ${s.total_cost_usd ?? "0"}
+                  </button>
                 </div>
               ))
             )}
           </section>
           <section className="card">
-            <h3>Live Steer Interrupt</h3>
+            <h3>Live Steer Interrupt ({activeSessionId})</h3>
             <form onSubmit={(e) => void submitSteer(e)} style={{ display: "flex", gap: 8 }}>
               <input
                 type="text"
@@ -130,14 +311,66 @@ export function App(): React.ReactElement {
             </form>
             {statusMsg && <p className="mono">{statusMsg}</p>}
           </section>
+          <section className="card" style={{ gridColumn: "1 / -1" }}>
+            <h3>Live SSE Stream ({events.length} events)</h3>
+            {events.length === 0 ? (
+              <p className="mono">No turn events recorded yet for {activeSessionId}.</p>
+            ) : (
+              events.map((ev) => (
+                <div key={ev.seq} className="mono">
+                  #{ev.seq} [{ev.kind}] {ev.summary}
+                  {(ev.tainted ?? ev["tainted?"]) ? " [TAINTED]" : ""}
+                </div>
+              ))
+            )}
+          </section>
         </div>
       )}
 
       {tab === "recon" && (
-        <section className="card">
-          <h3>Recon-in-MoDB PEEK Map</h3>
-          <div className="mono">{peek}</div>
-        </section>
+        <div className="grid">
+          <section className="card" style={{ gridColumn: "1 / -1" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3>Recon-in-MoDB PEEK Map</h3>
+              <button
+                className="primary"
+                disabled={indexing}
+                onClick={() => void triggerIndex()}
+              >
+                {indexing ? "Indexing..." : "Re-index Workspace"}
+              </button>
+            </div>
+            {crawlSummary && <p className="mono">{crawlSummary}</p>}
+            <pre className="mono" style={{ whiteSpace: "pre-wrap" }}>{peek}</pre>
+          </section>
+          <section className="card" style={{ gridColumn: "1 / -1" }}>
+            <h3>Verified Memory Search (MoDB FTS5)</h3>
+            <form onSubmit={(e) => void searchMemories(e)} style={{ display: "flex", gap: 8 }}>
+              <input
+                type="text"
+                placeholder="Search verified invariants & architecture decisions..."
+                value={memoryQuery}
+                onChange={(e) => setMemoryQuery(e.target.value)}
+              />
+              <button className="primary" type="submit">
+                Search
+              </button>
+            </form>
+            <div style={{ marginTop: 12 }}>
+              {memories.length === 0 ? (
+                <p className="mono">No matching verified memories.</p>
+              ) : (
+                memories.map((m) => (
+                  <div key={m.id} className="mono" style={{ marginBottom: 6 }}>
+                    <strong>{m.title}</strong> [{m.kind}]{" "}
+                    {(m.drifted ?? m["drifted?"]) ? "(DRIFTED)" : "(VERIFIED)"}
+                    {m.content ? ` — ${m.content}` : ""}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
       )}
 
       {tab === "worlds" && (
@@ -147,11 +380,34 @@ export function App(): React.ReactElement {
             <p className="mono">No open speculative worlds.</p>
           ) : (
             worlds.map((w) => (
-              <div key={w.world_id} className="mono">
-                {w.world_id} [{w.status}] -&gt; {w.workspace_path}
+              <div
+                key={w.world_id}
+                className="mono"
+                style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}
+              >
+                <span>
+                  {w.world_id} [{w.status}] -&gt; {w.workspace_path}
+                </span>
+                {w.status === "open" && (
+                  <>
+                    <button
+                      className="primary"
+                      onClick={() => void actOnWorld(w.world_id, "land")}
+                    >
+                      Land
+                    </button>
+                    <button
+                      className="tab"
+                      onClick={() => void actOnWorld(w.world_id, "drop")}
+                    >
+                      Drop
+                    </button>
+                  </>
+                )}
               </div>
             ))
           )}
+          {statusMsg && <p className="mono">{statusMsg}</p>}
         </section>
       )}
     </div>

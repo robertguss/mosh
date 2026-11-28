@@ -42,10 +42,30 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
             println!("{report}");
             Ok(())
         }
-        cli::Command::Orient => {
+        cli::Command::Orient { refresh } => {
             let http = client::DaemonClient::new(&base_url)?;
-            let peek = http.orient()?;
+            let peek = if refresh {
+                http.trigger_index(500)?.peek
+            } else {
+                http.orient()?
+            };
             println!("{peek}");
+            Ok(())
+        }
+        cli::Command::Index { max_files } => {
+            let http = client::DaemonClient::new(&base_url)?;
+            let reply = http.trigger_index(max_files)?;
+            println!(
+                "Indexed workspace: scanned={} updated={} skipped={} symbols={} edges={} test_links={} uniforms={}\n{}",
+                reply.report.files_scanned,
+                reply.report.files_updated,
+                reply.report.files_skipped_unchanged,
+                reply.report.symbols_indexed,
+                reply.report.edges_indexed,
+                reply.report.test_links_created,
+                reply.uniforms_count,
+                reply.peek
+            );
             Ok(())
         }
         cli::Command::Worlds => {

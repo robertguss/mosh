@@ -1,6 +1,7 @@
 //! Pure state reducer driving the 5-panel Mosh TUI without side effects.
 
 use crate::client::{TurnEventDto, WorldDto};
+use crate::sse::SseFrame;
 
 /// Active focus panel inside Mosh's 5-panel workbench UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct AppState {
     pub kv_cache_status: String,
     /// Dynamic session taint badge (`CLEAN` or `TAINTED`).
     pub tainted: bool,
+    /// True while background WHATWG SSE stream is attached.
+    pub sse_connected: bool,
     /// Current command input buffer.
     pub input_buf: String,
     /// Active UI focus panel.
@@ -52,11 +55,10 @@ impl AppState {
             spent_usd: "0.0000".to_string(),
             kv_cache_status: "KV:PINNED".to_string(),
             tainted: false,
+            sse_connected: false,
             input_buf: String::new(),
             focus: ActivePanel::Input,
-            status_line:
-                "Ready (`Tab` switches panels, `Enter` queues, `/steer ...` interrupts, `q` quits)"
-                    .to_string(),
+            status_line: "Tab=panel Enter=send `i`/index=crawl `r`/refresh=sync q=quit".to_string(),
         }
     }
 
@@ -79,6 +81,32 @@ impl AppState {
             self.events.push(ev);
         }
     }
+
+    /// Applies one decoded WHATWG `SseFrame` cleanly into pure TUI state.
+    pub fn apply_sse_frame(&mut self, frame: &SseFrame) {
+        match frame.event.as_deref() {
+            Some("mosh.turn") | None => {
+                if let Ok(ev) = serde_json::from_str::<TurnEventDto>(&frame.data) {
+                    self.push_event(ev);
+                }
+            }
+            Some("mosh.inbox") => {
+                self.status_line = "SSE: inbox message published".to_string();
+            }
+            Some("mosh.recon.indexed") => {
+                self.status_line = "SSE: workspace Recon index updated".to_string();
+            }
+            Some("mosh.world.landed") => {
+                self.status_line = "SSE: speculative world landed".to_string();
+            }
+            Some("mosh.world.dropped") => {
+                self.status_line = "SSE: speculative world dropped".to_string();
+            }
+            Some(other) => {
+                self.status_line = format!("SSE event: {other}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -99,5 +127,46 @@ mod tests {
         assert!(app.tainted);
         app.cycle_focus();
         assert_eq!(app.focus, ActivePanel::Transcript);
+    }
+
+    #[test]
+    fn apply_sse_frame_handles_turn_both_taint_keys_and_status_events() {
+        let mut app = AppState::new("s2");
+        app.apply_sse_frame(&SseFrame {
+            id: Some("1".into()),
+            event: Some("mosh.turn".into()),
+            data: "{\"session_id\":\"s2\",\"seq\":1,\"kind\":\"edit\",\"summary\":\"src/a.mo\",\"tainted\":true}".into(),
+        });
+        assert_eq!(app.events.len(), 1);
+        assert!(app.tainted);
+
+        app.apply_sse_frame(&SseFrame {
+            id: Some("2".into()),
+            event: Some("mosh.turn".into()),
+            data: "{\"seq\":2,\"kind\":\"verify_pass\",\"summary\":\"ok\",\"tainted?\":false}"
+                .into(),
+        });
+        assert_eq!(app.events.len(), 2);
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.inbox".into()),
+            data: "{}".into(),
+        });
+        assert!(app.status_line.contains("inbox"));
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.recon.indexed".into()),
+            data: "{}".into(),
+        });
+        assert!(app.status_line.contains("Recon"));
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.world.landed".into()),
+            data: "{}".into(),
+        });
+        assert!(app.status_line.contains("landed"));
     }
 }

@@ -1,7 +1,11 @@
 ## Polyglot Uniform Registry: composes matching language Uniforms (`Mo+Arvo`, `Rust`,
 ## `TypeScript`, `Python`) and gracefully probes external LSP binaries without failing when absent.
 module Uniforms.Registry
-expose probe_program?, detect_uniforms, uniform_for_path, compose_verify_commands
+expose probe_program?,
+detect_uniforms,
+detect_uniforms_ro,
+uniform_for_path,
+compose_verify_commands
 use Command
 use Types{UniformSpec}
 use Uniforms.Mo
@@ -16,25 +20,45 @@ fn probe_program?(cmd: Command, program: Text) : Bool
   end
 end
 
-fn detect_uniforms(files: Files, cmd: Command) : List(UniformSpec)
+fn detect_uniforms_with_flags(
+  rf: ReadFiles,
+  mo_lsp?: Bool,
+  rust_lsp?: Bool,
+  ts_lsp?: Bool,
+  py_lsp?: Bool
+) : List(UniformSpec)
   var out = []
-  case Mo.detect_mo_uniform(files, probe_program?(cmd, "mo"))
+  case Mo.detect_mo_uniform_ro(rf, mo_lsp?)
     Some(u): out = out.append(u)
     None: Unit
   end
-  case Rust.detect_rust_uniform(files, probe_program?(cmd, "rust-analyzer"))
+  case Rust.detect_rust_uniform_ro(rf, rust_lsp?)
     Some(u): out = out.append(u)
     None: Unit
   end
-  case Typescript.detect_ts_uniform(files, probe_program?(cmd, "typescript-language-server"))
+  case Typescript.detect_ts_uniform_ro(rf, ts_lsp?)
     Some(u): out = out.append(u)
     None: Unit
   end
-  case Python.detect_py_uniform(files, probe_program?(cmd, "pyright-langserver"))
+  case Python.detect_py_uniform_ro(rf, py_lsp?)
     Some(u): out = out.append(u)
     None: Unit
   end
   out
+end
+
+fn detect_uniforms_ro(rf: ReadFiles, assume_lsp?: Bool) : List(UniformSpec)
+  detect_uniforms_with_flags(rf, assume_lsp?, assume_lsp?, assume_lsp?, assume_lsp?)
+end
+
+fn detect_uniforms(files: Files, cmd: Command) : List(UniformSpec)
+  detect_uniforms_with_flags(
+    files.read_only,
+    probe_program?(cmd, "mo"),
+    probe_program?(cmd, "rust-analyzer"),
+    probe_program?(cmd, "typescript-language-server"),
+    probe_program?(cmd, "pyright-langserver")
+  )
 end
 
 fn uniform_for_path(uniforms: List(UniformSpec), rel_path: Text) : Option(UniformSpec)

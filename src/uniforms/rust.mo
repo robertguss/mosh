@@ -1,10 +1,10 @@
 ## Rust Adaptive Language Uniform.
 module Uniforms.Rust
-expose detect_rust_uniform
+expose detect_rust_uniform, detect_rust_uniform_ro
 use Types{UniformSpec}
 
-fn detect_rust_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
-  has_rust = files.exists?("Cargo.toml") or files.exists?("tui/Cargo.toml")
+fn detect_rust_uniform_ro(rf: ReadFiles, lsp_ready?: Bool) : Option(UniformSpec)
+  has_rust = rf.exists?("Cargo.toml") or rf.exists?("tui/Cargo.toml")
   if not has_rust
     return None
   end
@@ -22,4 +22,8 @@ fn detect_rust_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
       arvo_detected?: false
     )
   )
+end
+
+fn detect_rust_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
+  detect_rust_uniform_ro(files.read_only, lsp_ready?)
 end

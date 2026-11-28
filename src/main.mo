@@ -11,6 +11,7 @@ api
 
   get "/health" Server.health
   get "/api/orient" Server.orient
+  post "/api/index" Server.run_index
   post "/mcp" McpServer.handle_mcp
 
   scope "/app"

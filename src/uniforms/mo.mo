@@ -1,14 +1,14 @@
 ## Mo (+ Arvo) Adaptive Language Uniform.
 module Uniforms.Mo
-expose detect_mo_uniform
+expose detect_mo_uniform, detect_mo_uniform_ro
 use Types{UniformSpec}
 
-fn detect_mo_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
-  has_mo = files.exists?("mo.toml") or files.exists?("src/main.mo") or files.exists?("src/types.mo")
+fn detect_mo_uniform_ro(rf: ReadFiles, lsp_ready?: Bool) : Option(UniformSpec)
+  has_mo = rf.exists?("mo.toml") or rf.exists?("src/main.mo") or rf.exists?("src/types.mo")
   if not has_mo
     return None
   end
-  arvo? = case files.read_text("mo.toml")
+  arvo? = case rf.read_text("mo.toml")
     Ok(toml): toml.ascii_lowercase.contains?("arvo")
     Error(_): false
   end
@@ -31,4 +31,8 @@ fn detect_mo_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
       arvo_detected?: arvo?
     )
   )
+end
+
+fn detect_mo_uniform(files: Files, lsp_ready?: Bool) : Option(UniformSpec)
+  detect_mo_uniform_ro(files.read_only, lsp_ready?)
 end

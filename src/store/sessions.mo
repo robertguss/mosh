@@ -8,6 +8,8 @@ list_sessions,
 update_session_usage,
 record_turn_event,
 list_turn_events,
+append_messages,
+list_messages,
 store_blob,
 get_blob,
 search_blobs,
@@ -23,10 +25,12 @@ use Types{
   FolioEntry,
   OffloadedBlob,
   SessionConfig,
+  SessionMessageRec,
   SessionMeta,
   SessionStatus,
   TokenUsage,
-  TurnEvent
+  TurnEvent,
+  TurnMessage
 }
 
 enum SessionStoreError
@@ -183,8 +187,67 @@ fn list_turn_events(db: Db, session_id: Text) : Result(List(TurnEvent), SessionS
     Schema.turns_table(),
     Schema.turns_by_session_index(),
     session_id
-  ).map_error(fn(e) TableFailure(e) end)
+  ).map_error(fn(e) SessTableErr(e) end)
   Ok(rows.map(fn(p) p.1 end))
+end
+
+fn msg_key(session_id: Text, seq: Int) : Text
+  "#{session_id}:#{seq.to_text.pad_left(10)}"
+end
+
+## Atomically appends conversation `TurnMessage` records for durable multi-turn session history.
+fn append_messages(db: Db, session_id: Text, msgs: List(TurnMessage), now: Time) : Result(
+  Db,
+  SessionStoreError
+)
+  if msgs.empty?
+    return Ok(db)
+  end
+  existing = try Table.lookup(
+    Ledger.store(db),
+    Schema.messages_table(),
+    Schema.messages_by_session_index(),
+    session_id
+  ).map_error(fn(e) SessTableErr(e) end)
+  var next_seq = 1
+  for p in existing
+    if p.1.seq >= next_seq
+      next_seq = p.1.seq + 1
+    end
+  end
+  meta = WriteMeta(
+    principal: "mosh:kernel",
+    action: "append_messages",
+    reason: "append #{msgs.size} msgs to #{session_id}",
+    at: now
+  )
+  Ledger.transact(
+    db,
+    meta,
+    "append #{msgs.size} messages '#{session_id}'",
+    Json.Object({"session_id": Json.String(session_id), "count": Json.int(msgs.size)}),
+    fn(e) SessLedgerErr(e) end,
+    fn(tx)
+      var t = tx
+      var seq = next_seq
+      for m in msgs
+        rec = SessionMessageRec(session_id: session_id, seq: seq, msg: m, created_at: now)
+        t = try Table.put(t, Schema.messages_table(), msg_key(session_id, seq), rec)
+        seq += 1
+      end
+      Ok((t, Unit))
+    end
+  ).map(fn(p) p.0 end)
+end
+
+fn list_messages(db: Db, session_id: Text) : Result(List(SessionMessageRec), SessionStoreError)
+  rows = try Table.lookup(
+    Ledger.store(db),
+    Schema.messages_table(),
+    Schema.messages_by_session_index(),
+    session_id
+  ).map_error(fn(e) SessTableErr(e) end)
+  Ok(rows.map(fn(p) p.1 end).sort_by(fn(r) r.seq end))
 end
 
 ## Persists an offloaded large output (`OffloadedBlob`) AND indexes its content & outline in FTS5/BM25.
@@ -259,6 +322,6 @@ fn list_folios(db: Db, session_id: Text) : Result(List(FolioEntry), SessionStore
     Schema.folios_table(),
     Schema.folios_by_session_index(),
     session_id
-  ).map_error(fn(e) TableFailure(e) end)
+  ).map_error(fn(e) SessTableErr(e) end)
   Ok(rows.map(fn(p) p.1 end))
 end

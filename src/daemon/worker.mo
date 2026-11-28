@@ -46,7 +46,7 @@ fn build_vault_from_env(env: Env) : Capseal.Vault
   Capseal.from_pairs(specs)
 end
 
-## Executes up to `max_steps` for `session_id` if pending inbox work exists.
+## Executes up to `8` tool-call steps for `session_id` after rehydrating persisted history.
 fn process_session_once(
   db0: Db,
   session_id: Text,
@@ -63,20 +63,11 @@ fn process_session_once(
   if pending.empty?
     return (db0, None)
   end
-  sess_opt = case Sessions.get_session(db0, session_id)
-    Ok(s): s
-    Error(_): None
-  end
-  case sess_opt
-    None: (db0, None)
-    Some(sess):
-      st = Loop.init_state(
-        session_id,
-        sess.config,
-        "You are Mosh, a surgical, deterministic-first software engineer.",
-        []
-      )
-      (db1, _st1, outcome) = Loop.run_step(db0, st, net, files, cmd, vault, false, now)
+  prompt = "You are Mosh, a surgical, deterministic-first software engineer."
+  case Loop.rehydrate_state(db0, session_id, prompt)
+    Error(_): (db0, None)
+    Ok(st):
+      (db1, _st1, outcome) = Loop.run_until_paused(db0, st, net, files, cmd, vault, 8, now)
       (db1, Some(outcome))
   end
 end
