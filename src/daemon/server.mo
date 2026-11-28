@@ -8,6 +8,7 @@ health,
 list_sessions,
 create_session,
 session_events,
+session_messages,
 session_stream,
 post_inbox,
 orient,
@@ -184,6 +185,32 @@ fn session_events(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Respo
   end
   Ok(
     Api.json_response(200, Json.Object({"session_id": Json.String(id), "events": Json.Array(arr)}))
+  )
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/messages`
+fn session_messages(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  recs = try Sessions.list_messages(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+  )
+  var arr = []
+  for r in recs
+    arr = arr.append(r.to_json)
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({"session_id": Json.String(id), "messages": Json.Array(arr)})
+    )
   )
 end
 

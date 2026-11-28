@@ -10,6 +10,7 @@ use Context.Folio
 use Context.Handoff
 use Context.Shaper
 use Http
+use Json
 use Modb.Ledger
 use Modb.Policy
 use Providers.Anthropic
@@ -36,6 +37,7 @@ use Types{
   SessionMeta,
   SessionStatus,
   TokenUsage,
+  ToolResult,
   TurnEvent,
   TurnMessage,
   empty_usage
@@ -171,6 +173,52 @@ test "sse decoders handle Anthropic, Gemini, and OpenAI-compatible incremental c
   assert acc_o.text_buf == "OpenRouter ok"
   assert acc_o.usage.input_tokens == 100
   assert acc_o.usage.cache_read_tokens == 200
+end
+
+test "anthropic request encoder merges consecutive same-role tool messages cleanly"
+  spec = test_models().0
+  t1 = TurnMessage(
+    role: Tool,
+    text: "out1",
+    tool_calls: [],
+    tool_result: Some(
+      ToolResult(
+        call_id: "c1",
+        name: "symbol",
+        output: "out1",
+        error?: false,
+        offload_ref: None,
+        tainted?: false
+      )
+    ),
+    tainted?: false,
+    cache_control: None
+  )
+  t2 = TurnMessage(
+    role: Tool,
+    text: "out2",
+    tool_calls: [],
+    tool_result: Some(
+      ToolResult(
+        call_id: "c2",
+        name: "orient",
+        output: "out2",
+        error?: false,
+        offload_ref: None,
+        tainted?: false
+      )
+    ),
+    tainted?: false,
+    cache_control: None
+  )
+  encoded = Anthropic.build_request_json(spec, "sys", [t1, t2], [], true)
+  assert Json.parse(encoded) is Ok(doc)
+  msgs = doc.list_at("messages") or []
+  assert msgs.size == 1
+  first = msgs.first or Json.Null
+  assert first.text_at("role") == Some("user")
+  blocks = first.list_at("content") or []
+  assert blocks.size == 2
 end
 
 test "context shaper offloads oversized output to MoDB FTS and retrieves deterministically via ctx_query"

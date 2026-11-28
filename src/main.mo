@@ -28,6 +28,7 @@ api
     get "" Server.list_sessions
     post "" Server.create_session
     get "/:id/events" Server.session_events
+    get "/:id/messages" Server.session_messages
     get "/:id/stream" Server.session_stream
     post "/:id/inbox" Server.post_inbox
   end

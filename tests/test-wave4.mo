@@ -288,6 +288,16 @@ test "worker persists multi-turn history into mosh_messages, runs multi-step too
   assert out2 is Some(Finished(reply: "Turn 2 rehydrated ok", usage: _, cost: _))
   assert Sessions.list_messages(db2, "s_multi") is Ok(saved2)
   assert saved2.size == 6
+  assert Sessions.list_turn_events(db2, "s_multi") is Ok(evs2)
+  assert evs2.any?(fn(e) e.kind == "assistant_reply" end)
+  assert Server.session_messages(
+    Api.get("/api/sessions/s_multi/messages"),
+    "s_multi",
+    files.read_only
+  ) is
+    Ok(msg_res)
+  assert msg_res.status == 200
+  assert (msg_res.body.decode_utf8 or "").contains?("Turn 2 rehydrated ok")
 end
 
 test "Crawler.crawl_workspace & POST /api/index skip junk dirs, detect 4 uniforms, and skip unchanged SHA-256"

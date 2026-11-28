@@ -23,6 +23,7 @@ use Types{
   SessionConfig,
   SessionStatus,
   TokenUsage,
+  TurnEvent,
   TurnMessage,
   add_usage,
   empty_usage
@@ -176,6 +177,36 @@ fn chars_in_messages(msgs: List(TurnMessage)) : Int
   n
 end
 
+fn record_loop_event(
+  db: Db,
+  st0: LoopState,
+  kind: Text,
+  summary: Text,
+  tokens: TokenUsage,
+  cost_usd: Decimal,
+  tainted?: Bool,
+  now: Time
+) : (Db, LoopState)
+  ev = TurnEvent(
+    session_id: st0.session_id,
+    seq: st0.next_seq,
+    kind: kind,
+    summary: summary,
+    payload_json: "{}",
+    tokens: tokens,
+    cost_usd: cost_usd,
+    tainted?: tainted?,
+    created_at: now
+  )
+  var st = st0
+  case Sessions.record_turn_event(db, ev)
+    Ok(d1):
+      st.next_seq += 1
+      (d1, st)
+    Error(_): (db, st)
+  end
+end
+
 ## Executes a single bounded agent turn step and returns `(next_db, next_state, AgentStepOutcome)`.
 fn run_step(
   db0: Db,
@@ -236,11 +267,18 @@ fn run_step(
     rate
   )
   case verdict
-    BudgetRefused(spent_usd: s, limit_usd: l): return (
-      db,
-      st,
-      StoppedBudget(spent_usd: s, limit_usd: l)
-    )
+    BudgetRefused(spent_usd: s, limit_usd: l):
+      (db_b, st_b) = record_loop_event(
+        db,
+        st,
+        "error",
+        "budget stopped ($#{s} >= $#{l})",
+        empty_usage(),
+        0.to_decimal,
+        false,
+        now
+      )
+      return (db_b, st_b, StoppedBudget(spent_usd: s, limit_usd: l))
     CacheHitExpected(estimated_cost_usd: _, estimated_savings_usd: _): Unit
     CacheMissWarning(reason: _, estimated_miss_cost_usd: _): Unit
   end
@@ -248,15 +286,26 @@ fn run_step(
   schemas = Tools.tool_schemas_json()
   case Client.complete_turn(net, vault, spec, st.system_prompt, st.messages, schemas)
     Error(pe):
+      err_txt = Client.to_text(pe)
       case claimed_id
         Some(cid):
-          case Inbox.mark_failed(db, cid, Client.to_text(pe), now)
+          case Inbox.mark_failed(db, cid, err_txt, now)
             Ok(d_fail): db = d_fail
             Error(_): Unit
           end
         None: Unit
       end
-      return (db, st, FailedStep(reason: Client.to_text(pe)))
+      (db_e, st_e) = record_loop_event(
+        db,
+        st,
+        "error",
+        err_txt,
+        empty_usage(),
+        0.to_decimal,
+        false,
+        now
+      )
+      return (db_e, st_e, FailedStep(reason: err_txt))
     Ok(reply):
       st.total_usage = add_usage(st.total_usage, reply.usage)
       st.spent_usd += reply.cost.total_usd
@@ -286,6 +335,18 @@ fn run_step(
           Ok(d_m): db = d_m
           Error(_): Unit
         end
+        (db_r, st_r) = record_loop_event(
+          db,
+          st,
+          "assistant_reply",
+          reply.text,
+          reply.usage,
+          reply.cost.total_usd,
+          false,
+          now
+        )
+        db = db_r
+        st = st_r
         case Sessions.update_session_usage(
           db,
           st.session_id,

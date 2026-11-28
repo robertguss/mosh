@@ -39,11 +39,20 @@ fn endpoint_url(spec: ModelSpec) : Text
   end
 end
 
-fn encode_message(m: TurnMessage) : Json
+fn wire_role(r: Role) : Text
+  case r
+    Assistant: "assistant"
+    System: "user"
+    User: "user"
+    Tool: "user"
+  end
+end
+
+fn encode_blocks(m: TurnMessage) : List(Json)
   case m.role
-    System: Json.Object({"role": Json.String("user"), "content": Json.String(m.text)})
+    System: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
     User:
-      blocks = case m.cache_control
+      case m.cache_control
         Some(cc): [
           Json.Object({
             "type": Json.String("text"),
@@ -53,7 +62,6 @@ fn encode_message(m: TurnMessage) : Json
         ]
         None: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
       end
-      Json.Object({"role": Json.String("user"), "content": Json.Array(blocks)})
     Assistant:
       var blocks = []
       if not m.text.empty?
@@ -78,9 +86,9 @@ fn encode_message(m: TurnMessage) : Json
       if blocks.empty?
         blocks = [Json.Object({"type": Json.String("text"), "text": Json.String("")})]
       end
-      Json.Object({"role": Json.String("assistant"), "content": Json.Array(blocks)})
+      blocks
     Tool:
-      blocks = case m.tool_result
+      case m.tool_result
         Some(tr): [
           Json.Object({
             "type": Json.String("tool_result"),
@@ -91,11 +99,19 @@ fn encode_message(m: TurnMessage) : Json
         ]
         None: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
       end
-      Json.Object({"role": Json.String("user"), "content": Json.Array(blocks)})
   end
 end
 
-## Encodes Anthropic `/v1/messages` request JSON with automatic ephemeral prompt-cache anchor on system prompt.
+fn append_blocks(a: List(Json), b: List(Json)) : List(Json)
+  var out = a
+  for item in b
+    out = out.append(item)
+  end
+  out
+end
+
+## Encodes Anthropic `/v1/messages` request JSON with automatic ephemeral prompt-cache anchor on
+## system prompt and alternating user/assistant role merging for consecutive tool/user turns.
 fn build_request_json(
   spec: ModelSpec,
   system_prompt: Text,
@@ -111,10 +127,29 @@ fn build_request_json(
     })
   ]
   var msg_list = []
+  var cur_role = ""
+  var cur_blocks = []
   for m in messages
     if not (m.role is System)
-      msg_list = msg_list.append(encode_message(m))
+      wr = wire_role(m.role)
+      bs = encode_blocks(m)
+      if cur_role == wr
+        cur_blocks = append_blocks(cur_blocks, bs)
+      else
+        if not cur_role.empty?
+          msg_list = msg_list.append(
+            Json.Object({"role": Json.String(cur_role), "content": Json.Array(cur_blocks)})
+          )
+        end
+        cur_role = wr
+        cur_blocks = bs
+      end
     end
+  end
+  if not cur_role.empty?
+    msg_list = msg_list.append(
+      Json.Object({"role": Json.String(cur_role), "content": Json.Array(cur_blocks)})
+    )
   end
   body = Json.Object({
     "model": Json.String(spec.model_id),

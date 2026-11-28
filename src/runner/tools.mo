@@ -82,7 +82,10 @@ fn tool_schemas_json() : List(Json)
       "refactor",
       "Deterministically replace an exact symbol/text across multiple workspace files.",
       {
-        "paths": Json.Object({"type": Json.String("array")}),
+        "paths": Json.Object({
+          "type": Json.String("array"),
+          "items": Json.Object({"type": Json.String("string")})
+        }),
         "target": Json.Object({"type": Json.String("string")}),
         "replacement": Json.Object({"type": Json.String("string")})
       },
@@ -93,7 +96,10 @@ fn tool_schemas_json() : List(Json)
       "Run allowed verification command (`mo`, `cargo`, `npm`, `pytest`, `git`) inside workspace.",
       {
         "program": Json.Object({"type": Json.String("string")}),
-        "args": Json.Object({"type": Json.String("array")})
+        "args": Json.Object({
+          "type": Json.String("array"),
+          "items": Json.Object({"type": Json.String("string")})
+        })
       },
       ["program", "args"]
     ),
@@ -114,7 +120,7 @@ fn tool_schemas_json() : List(Json)
       "Run a confined shell command guarded by Lethal Trifecta taint and Confinement rules.",
       {
         "command": Json.Object({"type": Json.String("string")}),
-        "network?": Json.Object({"type": Json.String("boolean")})
+        "network": Json.Object({"type": Json.String("boolean")})
       },
       ["command"]
     )
@@ -734,7 +740,9 @@ fn execute_tool_call(
         now
       )
     end
-    net_flag = raw_cmd.ascii_lowercase.contains?("http")
+    net_flag = raw_cmd.ascii_lowercase.contains?("http") or (
+      args.bool_at("network") or (args.bool_at("network?") or false)
+    )
     var db = db0
     if net_flag
       case Taint.check_action(db, session_id, "shell_network", now)
