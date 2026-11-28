@@ -136,6 +136,10 @@ fn redact_secrets(vault: Vault, text: Text) : Text
       "using token sk-topsecret-value here"
     ) ==
       "using token [REDACTED:k] here"
+    redact_secrets(from_pairs([("k6", "K6", "api.example.com", "abcdef")]), "got abcdef") ==
+      "got [REDACTED:k6]"
+    redact_secrets(from_pairs([("k5", "K5", "api.example.com", "abcde")]), "got abcde") ==
+      "got abcde"
   end
 
   var clean = text

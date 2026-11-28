@@ -25,22 +25,31 @@ test_links_table,
 memory_table,
 memory_fts,
 symbols_fts,
+checkpoints_table,
+checkpoints_by_session_index,
+world_workspaces_table,
+extensions_table,
+rlm_queries_table,
 open_state
 use Modb.Fts{FtsIndex}
 use Modb.Ledger{Db, LedgerError, Schema}
 use Modb.Table{Index, Table}
 use Types{
+  CheckpointRec,
   CodeEdgeRec,
   CodeFileRec,
   CodeSymbolRec,
+  ExtensionRec,
   FolioEntry,
   InboxItem,
   McpServerPin,
   OffloadedBlob,
+  RlmSubQueryRec,
   SessionMeta,
   TestLinkRec,
   TurnEvent,
-  VerifiedMemoryRec
+  VerifiedMemoryRec,
+  WorldWorkspaceRec
 }
 
 state_file_path = ".mosh/state.modb"
@@ -135,6 +144,26 @@ end
 
 fn symbols_fts() : FtsIndex
   Fts.index("mosh_symbols")
+end
+
+fn checkpoints_by_session_index() : Index(Text, CheckpointRec, Text)
+  Table.text_index[Text, CheckpointRec]("mosh_checkpoints_by_session", fn(c) c.session_id end)
+end
+
+fn checkpoints_table() : Table(Text, CheckpointRec)
+  Table.text_key[CheckpointRec]("mosh_checkpoints").with_index(checkpoints_by_session_index())
+end
+
+fn world_workspaces_table() : Table(Text, WorldWorkspaceRec)
+  Table.text_key[WorldWorkspaceRec]("mosh_world_workspaces")
+end
+
+fn extensions_table() : Table(Text, ExtensionRec)
+  Table.text_key[ExtensionRec]("mosh_extensions")
+end
+
+fn rlm_queries_table() : Table(Text, RlmSubQueryRec)
+  Table.text_key[RlmSubQueryRec]("mosh_rlm_queries")
 end
 
 fn open_state(files: Files, path: Text, now: Time) : Result(Db, LedgerError)

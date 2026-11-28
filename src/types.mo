@@ -29,6 +29,11 @@ MemoryKind(..),
 VerifiedMemoryRec(..),
 UniformSpec(..),
 ImpactReport(..),
+CheckpointRec(..),
+ProjectionStrategy(..),
+WorldWorkspaceRec(..),
+ExtensionRec(..),
+RlmSubQueryRec(..),
 provider_to_text,
 provider_from_text,
 trust_level_rank,
@@ -409,4 +414,59 @@ struct ImpactReport
   caller_files: List(Text)
   linked_tests: List(Text)
   coverage: CoverageTag
+end
+
+## Tier-1 atomic pre-edit file snapshot persisted in `mosh_checkpoints` for safe `/undo`.
+struct CheckpointRec
+  id: Text
+  session_id: Text
+  file_path: Text
+  before_sha256: Text
+  after_sha256: Text
+  before_content: Text
+  created_at: Time
+end
+
+## Workspace isolation projection strategy chosen per host filesystem.
+enum ProjectionStrategy
+  ReflinkCow
+  GitWorktreeOverlay
+end
+
+## Persistent OS workspace projection & exclusive lease record backing a Speculative World.
+struct WorldWorkspaceRec
+  world_id: Text
+  strategy: ProjectionStrategy
+  workspace_path: Text
+  claimed_paths: List(Text)
+  status: Text
+  created_at: Time
+  updated_at: Time
+end
+
+## Candidate or hot-activated self-growing Mo extension tracked with capability audit.
+struct ExtensionRec
+  id: Text
+  module_path: Text
+  sha256: Text
+  capabilities: List(Text)
+  exports: List(Text)
+  risk_level: Text
+  proposal_id: Option(Text)
+  approved?: Bool
+  approved_by: Text
+  active?: Bool
+  updated_at: Time
+end
+
+## Audit record for a cache-warmed, taint-propagating Mo-RLM `sub_lm_query`.
+struct RlmSubQueryRec
+  id: Text
+  parent_session_id: Text
+  child_session_id: Text
+  prompt: Text
+  answer: Text
+  cost_usd: Decimal
+  tainted?: Bool
+  created_at: Time
 end
