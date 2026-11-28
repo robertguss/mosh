@@ -11,11 +11,14 @@ use Command
 use Context.Shaper
 use Json
 use Modb.Ledger{Db}
+use Recon.Orient
+use Runner.SurgicalEdit{SurgicalEditOutcome}
 use Security.Capseal
 use Security.Confinement
 use Store.Sessions
 use Store.Taint
 use Types{ToolCall, ToolResult, TurnEvent, empty_usage}
+use Uniforms.Registry
 
 enum ToolDispatchOutcome
   ToolCompleted(
@@ -317,6 +320,12 @@ fn execute_tool_call(
 
   if call.name == "orient"
     raw_path = args.text_at("path") or "."
+    mode = args.text_at("mode") or "list"
+    if mode == "peek"
+      uniforms = Registry.detect_uniforms(files, cmd)
+      peek_txt = Orient.build_peek_map(db0, uniforms, 20)
+      return shape_and_record(db0, session_id, seq0, call, peek_txt, false, false, [], vault, now)
+    end
     case Confinement.resolve_under_workspace(raw_path)
       Error(ce): return shape_and_record(
         db0,
@@ -435,6 +444,7 @@ fn execute_tool_call(
     raw_path = args.text_at("path") or ""
     target = args.text_at("target") or ""
     repl = args.text_at("replacement") or ""
+    verify? = args.bool_at("verify?") or false
     case Confinement.resolve_under_workspace(raw_path)
       Error(ce): return shape_and_record(
         db0,
@@ -450,65 +460,33 @@ fn execute_tool_call(
       )
       Ok(rel):
         discovered = discover_governance_files(files, rel, seen_governance)
-        case files.read_text(rel)
-          Error(fe): return shape_and_record(
-            db0,
+        case SurgicalEdit.apply_surgical_edit(db0, files, cmd, rel, target, repl, verify?, now)
+          SurgicalRejected(db: db_err, reason: msg): return shape_and_record(
+            db_err,
             session_id,
             seq0,
             call,
-            "edit read error: #{fe.to_text}",
+            msg,
             true,
             false,
             discovered,
             vault,
             now
           )
-          Ok(old_txt):
-            occ = count_occurrences(old_txt, target)
-            if occ != 1
-              return shape_and_record(
-                db0,
-                session_id,
-                seq0,
-                call,
-                "edit refused: target matched #{occ} times in #{rel} (must match exactly once)",
-                true,
-                false,
-                discovered,
-                vault,
-                now
-              )
-            end
-            new_txt = old_txt.replace(target, repl)
-            case files.write_text(rel, new_txt)
-              Error(fe): return shape_and_record(
-                db0,
-                session_id,
-                seq0,
-                call,
-                "edit write error: #{fe.to_text}",
-                true,
-                false,
-                discovered,
-                vault,
-                now
-              )
-              Ok(_):
-                db1 = append_ev(db0, session_id, seq0, "edit", rel, false, now)
-                delta = Shaper.line_diff_summary(old_txt, new_txt)
-                return shape_and_record(
-                  db1,
-                  session_id,
-                  seq0 + 1,
-                  call,
-                  "edited #{rel}: #{delta}",
-                  false,
-                  false,
-                  discovered,
-                  vault,
-                  now
-                )
-            end
+          SurgicalEdited(db: db_ed, summary_with_footer: footer, verify_passed?: v_ok):
+            db1 = append_ev(db_ed, session_id, seq0, "edit", rel, false, now)
+            return shape_and_record(
+              db1,
+              session_id,
+              seq0 + 1,
+              call,
+              footer,
+              not v_ok,
+              false,
+              discovered,
+              vault,
+              now
+            )
         end
     end
   else if call.name == "refactor"

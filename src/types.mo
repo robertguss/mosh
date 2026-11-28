@@ -20,11 +20,22 @@ InboxStatus(..),
 InboxItem(..),
 McpServerPin(..),
 AgentStepOutcome(..),
+CoverageTag(..),
+CodeFileRec(..),
+CodeSymbolRec(..),
+CodeEdgeRec(..),
+TestLinkRec(..),
+MemoryKind(..),
+VerifiedMemoryRec(..),
+UniformSpec(..),
+ImpactReport(..),
 provider_to_text,
 provider_from_text,
 trust_level_rank,
 trust_level_max,
 role_to_text,
+coverage_to_text,
+memory_kind_to_text,
 empty_usage,
 add_usage
 
@@ -287,4 +298,115 @@ enum AgentStepOutcome
   BlockedSecurity(reason: Text)
   PausedDiscovery(new_files: List(Text))
   FailedStep(reason: Text)
+end
+
+## Test/verification freshness tag tracked per indexed file in Recon-in-MoDB.
+enum CoverageTag
+  CoverageVerified
+  CoverageStale
+  CoverageUnknown
+end
+
+fn coverage_to_text(tag: CoverageTag) : Text
+  case tag
+    CoverageVerified: "VERIFIED"
+    CoverageStale: "STALE"
+    CoverageUnknown: "UNKNOWN"
+  end
+end
+
+## Indexed source file summary stored in `mosh_code_files`.
+struct CodeFileRec
+  path: Text
+  sha256: Text
+  language: Text
+  line_count: Int
+  module_name: Text
+  exports: List(Text)
+  uses: List(Text)
+  coverage: CoverageTag
+  indexed_at: Time
+end
+
+## Extracted code symbol (function/struct/enum/class) stored in `mosh_code_symbols`.
+struct CodeSymbolRec
+  id: Text
+  file_path: Text
+  module_name: Text
+  name: Text
+  kind: Text
+  signature: Text
+  start_line: Int
+  end_line: Int
+  exported?: Bool
+end
+
+## Directional call/import relationship stored in `mosh_code_edges`.
+struct CodeEdgeRec
+  id: Text
+  from_symbol: Text
+  from_file: Text
+  to_symbol: Text
+  kind: Text
+end
+
+## Explicit source-file to test-file link stored in `mosh_test_links`.
+struct TestLinkRec
+  id: Text
+  source_path: Text
+  test_path: Text
+  verified?: Bool
+  updated_at: Time
+end
+
+## Category of curated, drift-checked repository memory.
+enum MemoryKind
+  MemDecision
+  MemPattern
+  MemDeadEnd
+end
+
+fn memory_kind_to_text(k: MemoryKind) : Text
+  case k
+    MemDecision: "DECISION"
+    MemPattern: "PATTERN"
+    MemDeadEnd: "DEAD_END"
+  end
+end
+
+## Curated verified memory item persisted in `mosh_memory` and indexed in `mosh_memory` FTS.
+struct VerifiedMemoryRec
+  id: Text
+  kind: MemoryKind
+  title: Text
+  body: Text
+  linked_paths: List(Text)
+  check_cmd: Option(Text)
+  confidence_pct: Int
+  drifted?: Bool
+  drift_reason: Option(Text)
+  updated_at: Time
+end
+
+## Language-adaptive toolchain & LSP configuration for a detected project Uniform.
+struct UniformSpec
+  id: Text
+  language: Text
+  extensions: List(Text)
+  format_cmd: List(Text)
+  check_cmd: List(Text)
+  test_cmd: List(Text)
+  lsp_program: Text
+  lsp_args: List(Text)
+  lsp_available?: Bool
+  arvo_detected?: Bool
+end
+
+## Reverse-caller impact and coverage summary computed deterministically from Recon-in-MoDB.
+struct ImpactReport
+  target_path: Text
+  callers: List(Text)
+  caller_files: List(Text)
+  linked_tests: List(Text)
+  coverage: CoverageTag
 end

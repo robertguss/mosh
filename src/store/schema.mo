@@ -15,11 +15,33 @@ inbox_table,
 inbox_by_session_index,
 mcp_pins_table,
 blobs_fts,
+code_files_table,
+code_symbols_table,
+code_symbols_by_file_index,
+code_edges_table,
+code_edges_by_from_index,
+code_edges_by_to_index,
+test_links_table,
+memory_table,
+memory_fts,
+symbols_fts,
 open_state
 use Modb.Fts{FtsIndex}
 use Modb.Ledger{Db, LedgerError, Schema}
 use Modb.Table{Index, Table}
-use Types{FolioEntry, InboxItem, McpServerPin, OffloadedBlob, SessionMeta, TurnEvent}
+use Types{
+  CodeEdgeRec,
+  CodeFileRec,
+  CodeSymbolRec,
+  FolioEntry,
+  InboxItem,
+  McpServerPin,
+  OffloadedBlob,
+  SessionMeta,
+  TestLinkRec,
+  TurnEvent,
+  VerifiedMemoryRec
+}
 
 state_file_path = ".mosh/state.modb"
 
@@ -71,6 +93,48 @@ end
 
 fn blobs_fts() : FtsIndex
   Fts.index("mosh_blobs")
+end
+
+fn code_files_table() : Table(Text, CodeFileRec)
+  Table.text_key[CodeFileRec]("mosh_code_files")
+end
+
+fn code_symbols_by_file_index() : Index(Text, CodeSymbolRec, Text)
+  Table.text_index[Text, CodeSymbolRec]("mosh_code_symbols_by_file", fn(s) s.file_path end)
+end
+
+fn code_symbols_table() : Table(Text, CodeSymbolRec)
+  Table.text_key[CodeSymbolRec]("mosh_code_symbols").with_index(code_symbols_by_file_index())
+end
+
+fn code_edges_by_from_index() : Index(Text, CodeEdgeRec, Text)
+  Table.text_index[Text, CodeEdgeRec]("mosh_code_edges_by_from", fn(e) e.from_symbol end)
+end
+
+fn code_edges_by_to_index() : Index(Text, CodeEdgeRec, Text)
+  Table.text_index[Text, CodeEdgeRec]("mosh_code_edges_by_to", fn(e) e.to_symbol end)
+end
+
+fn code_edges_table() : Table(Text, CodeEdgeRec)
+  Table.text_key[CodeEdgeRec]("mosh_code_edges").with_index(code_edges_by_from_index()).with_index(
+    code_edges_by_to_index()
+  )
+end
+
+fn test_links_table() : Table(Text, TestLinkRec)
+  Table.text_key[TestLinkRec]("mosh_test_links")
+end
+
+fn memory_table() : Table(Text, VerifiedMemoryRec)
+  Table.text_key[VerifiedMemoryRec]("mosh_memory")
+end
+
+fn memory_fts() : FtsIndex
+  Fts.index("mosh_memory")
+end
+
+fn symbols_fts() : FtsIndex
+  Fts.index("mosh_symbols")
 end
 
 fn open_state(files: Files, path: Text, now: Time) : Result(Db, LedgerError)
