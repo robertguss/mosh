@@ -343,3 +343,64 @@ test "Crawler.crawl_workspace & POST /api/index skip junk dirs, detect 4 uniform
   assert Graph.list_files(pair2.0) is Ok(fs)
   assert fs.size == 4
 end
+
+test "POST /api/sessions/:id/run executes turn synchronously via Worker.run_session_prompt"
+  now = t0()
+  clk = Clock.fixed(now)
+  files = Files.in_memory({})
+  assert Schema.open_state(files, Schema.state_file_path, now) is Ok(db0)
+  spec = ModelSpec(
+    provider: AnthropicApi,
+    base_url: "https://api.anthropic.com",
+    model_id: "claude-sonnet-4-5",
+    secret_env_name: "ANTHROPIC_API_KEY",
+    max_output_tokens: 1024,
+    context_window: 200000
+  )
+  cfg = SessionConfig(
+    workspace_root: ".",
+    root_model: spec,
+    sub_model: spec,
+    uniforms: [],
+    max_cost_usd: 5.to_decimal,
+    rlm_sub_budget_usd: 1.to_decimal,
+    strict_sandbox?: true
+  )
+  assert Sessions.create_session(db0, "s_sync", "Sync Run", cfg, None, None, now) is Ok(_)
+
+  sys_p = "You are Mosh, a surgical, deterministic-first software engineer."
+  u1 = TurnMessage(
+    role: User,
+    text: "ping sync",
+    tool_calls: [],
+    tool_result: None,
+    tainted?: false,
+    cache_control: None
+  )
+  r1 = fake_anthropic_req(spec, sys_p, [u1])
+  sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Sync reply ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\"}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n"
+  net = Network.fake(
+    Http.replies([
+      (
+        r1,
+        Http.Response(
+          status: 200,
+          headers: [("Content-Type", "text/event-stream")],
+          body: sse.bytes
+        )
+      )
+    ])
+  )
+  cmd = Command.fake(Command.replies([]))
+  env = Env.of({"ANTHROPIC_API_KEY": "sk-w"})
+  run_req = Api.post("/api/sessions/s_sync/run").with_json(
+    Json.Object({"body": Json.String("ping sync"), "kind": Json.String("queue")})
+  )
+
+  assert Worker.run_session_prompt(run_req, "s_sync", files, net, cmd, env, clk) is Ok(res)
+  assert res.status == 200
+  body_txt = res.body.decode_utf8 or ""
+  assert body_txt.contains?("\"outcome\":\"finished\"")
+  assert body_txt.contains?("Sync reply ok")
+  assert not Api.sse_published_events(res).empty?
+end

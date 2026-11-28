@@ -19,12 +19,119 @@ pub struct SessionSummary {
     pub id: String,
     /// Human-readable session title.
     pub title: String,
+    /// Lifecycle status (`idle`, `running`, `completed`, ...).
+    #[serde(default)]
+    pub status: String,
     /// Total USD cost formatted as exact decimal string.
     #[serde(default)]
     pub total_cost_usd: String,
     /// Turn counter.
     #[serde(default)]
     pub turn_count: i64,
+    /// Cumulative input tokens.
+    #[serde(default)]
+    pub total_input_tokens: i64,
+    /// Cumulative output tokens.
+    #[serde(default)]
+    pub total_output_tokens: i64,
+    /// Cumulative cached-read tokens.
+    #[serde(default)]
+    pub total_cache_read_tokens: i64,
+    /// Cumulative cached-write tokens.
+    #[serde(default)]
+    pub total_cache_write_tokens: i64,
+    /// Optional nested `config` JSON carrying `root_model.model_id`.
+    #[serde(default)]
+    pub config: Value,
+}
+
+impl SessionSummary {
+    /// Returns the configured root model identifier if present in `config`.
+    #[must_use]
+    pub fn model_id(&self) -> Option<&str> {
+        self.config
+            .get("root_model")
+            .and_then(|m| m.get("model_id"))
+            .and_then(Value::as_str)
+    }
+}
+
+/// Model tool call payload inside `TurnMessageDto`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCallDto {
+    /// Tool call identifier.
+    pub id: String,
+    /// Tool name (`orient`, `symbol`, `edit`, ...).
+    pub name: String,
+    /// JSON arguments string.
+    #[serde(default)]
+    pub arguments_json: String,
+}
+
+/// Tool execution result payload inside `TurnMessageDto`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResultDto {
+    /// Matching tool call ID.
+    pub call_id: String,
+    /// Tool name.
+    pub name: String,
+    /// Shaped tool output text.
+    #[serde(default)]
+    pub output: String,
+    /// Whether tool execution reported an error.
+    #[serde(default, rename = "error?", alias = "error")]
+    pub is_error: bool,
+    /// Whether tool output introduced untrusted taint.
+    #[serde(default, rename = "tainted?", alias = "tainted")]
+    pub tainted: bool,
+}
+
+/// Normalized conversation turn message (`User`, `Assistant`, `Tool`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnMessageDto {
+    /// Message role (`user`, `assistant`, `tool`, `system`).
+    pub role: String,
+    /// Plain text content.
+    #[serde(default)]
+    pub text: String,
+    /// Tool calls invoked in this message.
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallDto>,
+    /// Tool execution output (when `role == "tool"`).
+    #[serde(default)]
+    pub tool_result: Option<ToolResultDto>,
+    /// Untrusted taint flag.
+    #[serde(default, rename = "tainted?", alias = "tainted")]
+    pub tainted: bool,
+}
+
+/// Persisted row returned inside `GET /api/sessions/:id/messages`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionMessageDto {
+    /// Session identifier.
+    pub session_id: String,
+    /// Monotonic message sequence number.
+    pub seq: i64,
+    /// Underlying normalized message.
+    pub msg: TurnMessageDto,
+}
+
+/// Response returned by `POST /api/sessions/:id/run`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunTurnReply {
+    /// Session identifier.
+    pub session_id: String,
+    /// Outcome tag (`finished`, `continued`, `stopped_budget`, `blocked_security`, `paused_discovery`, `failed`).
+    pub outcome: String,
+    /// Final assistant reply text when `outcome == "finished"`.
+    #[serde(default)]
+    pub reply: String,
+    /// Optional failure or stop explanation.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Updated session metadata snapshot.
+    #[serde(default)]
+    pub session: Option<SessionSummary>,
 }
 
 /// Turn event item returned by `/api/sessions/:id/events`.
@@ -124,6 +231,16 @@ struct EventsReply {
     events: Vec<TurnEventDto>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionsReply {
+    sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesReply {
+    messages: Vec<SessionMessageDto>,
+}
+
 /// Pure-std HTTP/1.1 client targeting `host:port` over local loopback TCP.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -151,12 +268,16 @@ impl DaemonClient {
         Ok(Self { host_port })
     }
 
-    fn connect(&self) -> Result<TcpStream, MoshError> {
+    fn connect_with_timeout(&self, timeout: Duration) -> Result<TcpStream, MoshError> {
         let stream = TcpStream::connect(&self.host_port)
             .map_err(|e| MoshError::Http(format!("connect {}: {e}", self.host_port)))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         Ok(stream)
+    }
+
+    fn connect(&self) -> Result<TcpStream, MoshError> {
+        self.connect_with_timeout(Duration::from_secs(10))
     }
 
     fn request(
@@ -165,7 +286,17 @@ impl DaemonClient {
         path: &str,
         json_body: Option<&str>,
     ) -> Result<String, MoshError> {
-        let mut stream = self.connect()?;
+        self.request_with_timeout(method, path, json_body, Duration::from_secs(10))
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, MoshError> {
+        let mut stream = self.connect_with_timeout(timeout)?;
         let body_bytes = json_body.map(str::as_bytes).unwrap_or(&[]);
         let req_head = if json_body.is_some() {
             format!(
@@ -249,13 +380,67 @@ impl DaemonClient {
         Ok(rep.events)
     }
 
+    /// Calls `GET /api/sessions/:id/messages`.
+    pub fn list_messages(&self, session_id: &str) -> Result<Vec<SessionMessageDto>, MoshError> {
+        let body = self.request("GET", &format!("/api/sessions/{session_id}/messages"), None)?;
+        let rep: MessagesReply = serde_json::from_str(&body)?;
+        Ok(rep.messages)
+    }
+
+    /// Looks up one session summary from `GET /api/sessions`.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>, MoshError> {
+        let body = self.request("GET", "/api/sessions", None)?;
+        let rep: SessionsReply = serde_json::from_str(&body)?;
+        Ok(rep.sessions.into_iter().find(|s| s.id == session_id))
+    }
+
     /// Ensures session exists via `POST /api/sessions` (ignores 409 conflict).
     pub fn ensure_session(&self, id: &str, title: &str) -> Result<(), MoshError> {
-        let payload = serde_json::json!({ "id": id, "title": title }).to_string();
+        self.ensure_session_with_model(id, title, "anthropic", "claude-sonnet-4-5")
+    }
+
+    /// Ensures session exists with explicit provider & model via `POST /api/sessions`.
+    pub fn ensure_session_with_model(
+        &self,
+        id: &str,
+        title: &str,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<(), MoshError> {
+        let payload = serde_json::json!({
+            "id": id,
+            "title": title,
+            "provider": provider,
+            "model_id": model_id,
+        })
+        .to_string();
         match self.request("POST", "/api/sessions", Some(&payload)) {
             Ok(_) | Err(MoshError::ApiStatus { status: 409, .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Executes one multi-step agent turn synchronously via `POST /api/sessions/:id/run`.
+    pub fn run_turn(
+        &self,
+        session_id: &str,
+        kind: &str,
+        sender: &str,
+        body: &str,
+    ) -> Result<RunTurnReply, MoshError> {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "sender": sender,
+            "body": body,
+        })
+        .to_string();
+        let raw = self.request_with_timeout(
+            "POST",
+            &format!("/api/sessions/{session_id}/run"),
+            Some(&payload),
+            Duration::from_secs(180),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
     }
 
     /// Enqueues a `steer` or `queue` message via `POST /api/sessions/:id/inbox`.

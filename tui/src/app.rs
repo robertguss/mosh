@@ -1,13 +1,13 @@
-//! Pure state reducer driving the 5-panel Mosh TUI without side effects.
+//! Pure state reducer driving the Mosh TUI chat workbench without side effects.
 
-use crate::client::{TurnEventDto, WorldDto};
+use crate::client::{SessionMessageDto, SessionSummary, TurnEventDto, WorldDto};
 use crate::sse::SseFrame;
 
-/// Active focus panel inside Mosh's 5-panel workbench UI.
+/// Active focus panel inside Mosh's workbench UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePanel {
-    /// Panel 1: Session turn & SSE event stream.
-    Transcript,
+    /// Panel 1: Readable wrapped Chat conversation (`You`, `Tool`, `Mosh`).
+    Chat,
     /// Panel 2: Recon orientation map & impact summary.
     Orient,
     /// Panel 3: Speculative MoDB worlds & file claims.
@@ -16,12 +16,18 @@ pub enum ActivePanel {
     Input,
 }
 
-/// Pure application state rendered into Ratatui's 5 panels.
+/// Pure application state rendered into Ratatui's panels.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    /// Daemon HTTP base URL (used for `/web` hint).
+    pub daemon_url: String,
     /// Attached session identifier.
     pub session_id: String,
-    /// Ordered turn events shown in Transcript panel.
+    /// Active model identifier shown in telemetry bar.
+    pub model_id: String,
+    /// Chronological persisted conversation messages.
+    pub messages: Vec<SessionMessageDto>,
+    /// Ordered turn events.
     pub events: Vec<TurnEventDto>,
     /// Current Recon PEEK orientation text.
     pub orient_peek: String,
@@ -29,12 +35,24 @@ pub struct AppState {
     pub worlds: Vec<WorldDto>,
     /// Current exact-decimal cost readout.
     pub spent_usd: String,
+    /// Cumulative input tokens.
+    pub input_tokens: i64,
+    /// Cumulative output tokens.
+    pub output_tokens: i64,
+    /// Cumulative cache-read tokens.
+    pub cache_read_tokens: i64,
     /// KV-cache prefix stability indicator.
     pub kv_cache_status: String,
     /// Dynamic session taint badge (`CLEAN` or `TAINTED`).
     pub tainted: bool,
     /// True while background WHATWG SSE stream is attached.
     pub sse_connected: bool,
+    /// True while a synchronous or multi-step turn is actively running.
+    pub busy: bool,
+    /// Prompt currently in-flight before `mosh_messages` reloads.
+    pub pending_user_prompt: Option<String>,
+    /// Lines scrolled upward from the bottom of the chat view (`0` = pinned to newest).
+    pub scroll_from_bottom: u16,
     /// Current command input buffer.
     pub input_buf: String,
     /// Active UI focus panel.
@@ -48,27 +66,50 @@ impl AppState {
     #[must_use]
     pub fn new(session_id: &str) -> Self {
         Self {
+            daemon_url: "http://127.0.0.1:7700".to_string(),
             session_id: session_id.to_string(),
+            model_id: "claude-sonnet-4-5".to_string(),
+            messages: Vec::new(),
             events: Vec::new(),
-            orient_peek: "[PEEK ORIENTATION MAP]\nWaiting for daemon...".to_string(),
+            orient_peek: "[PEEK ORIENTATION MAP]\nIndexing workspace...".to_string(),
             worlds: Vec::new(),
             spent_usd: "0.0000".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
             kv_cache_status: "KV:PINNED".to_string(),
             tainted: false,
             sse_connected: false,
+            busy: false,
+            pending_user_prompt: None,
+            scroll_from_bottom: 0,
             input_buf: String::new(),
             focus: ActivePanel::Input,
-            status_line: "Tab=panel Enter=send `i`/index=crawl `r`/refresh=sync q=quit".to_string(),
+            status_line: "Enter=send | /steer /index /web /quit | Up/Down=scroll | Tab=panel"
+                .to_string(),
+        }
+    }
+
+    /// Updates cost, token counters, and model name from a `SessionSummary`.
+    pub fn apply_session(&mut self, sess: &SessionSummary) {
+        if !sess.total_cost_usd.is_empty() {
+            self.spent_usd.clone_from(&sess.total_cost_usd);
+        }
+        self.input_tokens = sess.total_input_tokens;
+        self.output_tokens = sess.total_output_tokens;
+        self.cache_read_tokens = sess.total_cache_read_tokens;
+        if let Some(mid) = sess.model_id() {
+            self.model_id = mid.to_string();
         }
     }
 
     /// Rotates focus deterministically across panels.
     pub fn cycle_focus(&mut self) {
         self.focus = match self.focus {
-            ActivePanel::Transcript => ActivePanel::Orient,
+            ActivePanel::Chat => ActivePanel::Orient,
             ActivePanel::Orient => ActivePanel::Worlds,
             ActivePanel::Worlds => ActivePanel::Input,
-            ActivePanel::Input => ActivePanel::Transcript,
+            ActivePanel::Input => ActivePanel::Chat,
         };
     }
 
@@ -89,6 +130,11 @@ impl AppState {
                 if let Ok(ev) = serde_json::from_str::<TurnEventDto>(&frame.data) {
                     self.push_event(ev);
                 }
+            }
+            Some("mosh.turn.done") => {
+                self.busy = false;
+                self.pending_user_prompt = None;
+                self.status_line = "Turn completed".to_string();
             }
             Some("mosh.inbox") => {
                 self.status_line = "SSE: inbox message published".to_string();
@@ -126,7 +172,7 @@ mod tests {
         });
         assert!(app.tainted);
         app.cycle_focus();
-        assert_eq!(app.focus, ActivePanel::Transcript);
+        assert_eq!(app.focus, ActivePanel::Chat);
     }
 
     #[test]

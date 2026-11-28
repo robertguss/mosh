@@ -31,6 +31,7 @@ api
     get "/:id/messages" Server.session_messages
     get "/:id/stream" Server.session_stream
     post "/:id/inbox" Server.post_inbox
+    post "/:id/run" Worker.run_session_prompt
   end
 
   scope "/api/worlds"

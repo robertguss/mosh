@@ -41,24 +41,37 @@ python3 scripts/benchmark_roi.py
 
 ## Quick Start
 
+Save an API key once (stored owner-only at `~/.config/mosh/env`, mode `0600`) or export `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY`:
+
 ```bash
-# Check toolchain binaries & workspace readiness
-mosh doctor
+mosh login
+```
 
-# Start the local-first Mo/Arvo daemon on http://127.0.0.1:7700
-mosh serve --port 7700 --data .
+Then run **one command** inside any repository — Mosh automatically starts & stops a local daemon, indexes the codebase, and opens the chat TUI:
 
-# Index workspace sources into Recon-in-MoDB (.mo, .rs, .ts/.tsx, .py) & print PEEK map
-mosh index
+```bash
+cd /path/to/any/repo
+mosh
+```
 
-# Print PEEK orientation map (pass --refresh to re-crawl first)
-mosh orient --refresh
+Or run a one-shot prompt cleanly from the terminal (prints answer + exact USD cost):
 
-# Queue a prompt or immediate mid-turn Steer interrupt
-mosh run --session-id default --steer "inspect failing tests first"
+```bash
+mosh -p "Inspect src/ and fix the failing test"
+```
 
-# Attach the 5-panel Rust TUI with live SSE streaming (`i` re-indexes, `r` syncs, `Tab` switches panels)
-mosh attach --session-id default
+Inside the interactive chat TUI:
+- Press `Enter` to send a prompt, or type `/steer <note>` to inject a mid-turn correction
+- Commands: `/index`, `/refresh`, `/web` (Arvo Companion URL), `/clear`, `/quit`
+- Scroll chat with `Up` / `Down` / `PageUp` / `PageDown`, switch panels with `Tab`, exit with `Esc` or `Ctrl+C`
+
+Optional standalone daemon & utility commands:
+
+```bash
+mosh doctor                               # Check toolchain binaries & saved credentials
+mosh serve --port 7700 --data .           # Keep daemon + Arvo Web UI running at http://127.0.0.1:7700/app
+mosh orient --refresh                     # Refresh Recon-in-MoDB index and print PEEK map
+mosh run --session-id feat --steer "..."  # Enqueue async mid-turn steer to a running session
 ```
 
 Install the Rust CLI/TUI from source:
@@ -89,6 +102,7 @@ npm run build
 | `GET /api/sessions/:id/events` | `ReadFiles`-only | Lists persisted session `TurnEvent` records |
 | `GET /api/sessions/:id/stream` | `ReadFiles`-only | Live chunked WHATWG SSE stream honoring `Last-Event-ID` catchup |
 | `POST /api/sessions/:id/inbox` | `Files` | Enqueues `steer` or `queue` prompt and emits `mosh.inbox` SSE |
+| `POST /api/sessions/:id/run` | `Files` + `Network` + `Env` | Executes multi-step agent turn synchronously & emits `mosh.turn.done` SSE |
 | `GET /api/worlds` | `ReadFiles`-only | Lists speculative worlds & workspace projections |
 | `POST /api/worlds/:id/land` | `Files` + `Command` | Atomically lands speculative world changes & emits `mosh.world.landed` SSE |
 | `POST /api/worlds/:id/drop` | `Files` + `Command` | Discards speculative world cleanly & emits `mosh.world.dropped` SSE |

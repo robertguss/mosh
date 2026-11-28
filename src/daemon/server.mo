@@ -4,6 +4,7 @@
 module Daemon.Server
 expose DaemonError(..),
 to_text,
+parse_req_json,
 health,
 list_sessions,
 create_session,
