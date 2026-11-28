@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (defaults to github.ref_name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: x86_64-linux
+          - os: macos-latest
+            target_name: aarch64-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Test and build Mosh Rust CLI/TUI
+        run: |
+          cargo test --manifest-path tui/Cargo.toml --all-targets
+          cargo build --release --manifest-path tui/Cargo.toml --bin mosh
+          ./tui/target/release/mosh --version
+
+      - name: Build Arvo React companion frontend
+        run: |
+          cd web/frontend
+          npm ci
+          npm run build
+
+      - name: Package release archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_NAME: ${{ matrix.target_name }}
+        run: |
+          RAW_TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          PKG_DIR="mosh-${RAW_TAG}-${TARGET_NAME}"
+          mkdir -p "$PKG_DIR/web/frontend"
+          cp tui/target/release/mosh mo.toml README.md LICENSE "$PKG_DIR/"
+          cp -R src "$PKG_DIR/"
+          cp -R web/frontend/dist "$PKG_DIR/web/frontend/"
+          tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+          echo "ASSET_FILE=${PKG_DIR}.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mosh-${{ matrix.target_name }}
+          path: ${{ env.ASSET_FILE }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum mosh-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/mosh-*.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: [build, publish]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap token
+        id: check_token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping automatic formula bump. Update robertguss/homebrew-tap Formula/mosh.rb manually or add HOMEBREW_TAP_TOKEN (Contents: Read & Write on robertguss/homebrew-tap)."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.check_token.outputs.enabled == 'true'
+        with:
+          name: mosh-x86_64-linux
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        if: steps.check_token.outputs.enabled == 'true'
+        with:
+          name: mosh-aarch64-macos
+          path: dist
+
+      - name: Update robertguss/homebrew-tap Formula/mosh.rb
+        if: steps.check_token.outputs.enabled == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          SRC_URL="https://github.com/robertguss/mosh/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL "$SRC_URL" -o src.tar.gz
+          SRC_SHA=$(sha256sum src.tar.gz | awk '{print $1}')
+          MAC_ARM_SHA=$(sha256sum "dist/mosh-${TAG}-aarch64-macos.tar.gz" | awk '{print $1}')
+          LINUX_INTEL_SHA=$(sha256sum "dist/mosh-${TAG}-x86_64-linux.tar.gz" | awk '{print $1}')
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/robertguss/homebrew-tap.git" tap
+          python3 - "$VERSION" "$TAG" "$MAC_ARM_SHA" "$LINUX_INTEL_SHA" "$SRC_SHA" <<'PY'
+          import pathlib, sys
+
+          version, tag, mac_sha, lin_sha, src_sha = sys.argv[1:6]
+          template = """class Mosh < Formula
+            desc "Minimal, deterministic-first AI coding agent harness built natively in Mo, MoDB, Arvo, and Rust"
+            homepage "https://github.com/robertguss/mosh"
+            version "__VERSION__"
+            license "MIT"
+
+            head do
+              url "https://github.com/robertguss/mosh.git", branch: "main"
+              depends_on "node" => :build
+              depends_on "rust" => :build
+            end
+
+            depends_on "robertguss/tap/arvo"
+            depends_on "robertguss/tap/mo"
+            depends_on "robertguss/tap/modb"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/robertguss/mosh/releases/download/__TAG__/mosh-__TAG__-aarch64-macos.tar.gz"
+                sha256 "__MAC_SHA__"
+              end
+
+              on_intel do
+                url "https://github.com/robertguss/mosh/archive/refs/tags/__TAG__.tar.gz"
+                sha256 "__SRC_SHA__"
+                depends_on "node" => :build
+                depends_on "rust" => :build
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/robertguss/mosh/releases/download/__TAG__/mosh-__TAG__-x86_64-linux.tar.gz"
+                sha256 "__LIN_SHA__"
+              end
+
+              on_arm do
+                url "https://github.com/robertguss/mosh/archive/refs/tags/__TAG__.tar.gz"
+                sha256 "__SRC_SHA__"
+                depends_on "node" => :build
+                depends_on "rust" => :build
+              end
+            end
+
+            def install
+              if File.exist?("tui/Cargo.toml")
+                system "cargo", "install", *std_cargo_args(path: "tui", root: libexec)
+                cd "web/frontend" do
+                  system "npm", "ci"
+                  system "npm", "run", "build"
+                end
+              else
+                (libexec/"bin").install "mosh"
+              end
+
+              libexec.install "mo.toml", "src"
+              if File.directory?("web/frontend/dist")
+                (libexec/"web/frontend").install "web/frontend/dist"
+              end
+
+              inreplace libexec/"mo.toml",
+                        'modb = { path = "../modb" }',
+                        %(modb = { path = "#{Formula["modb"].opt_libexec}" })
+              inreplace libexec/"mo.toml",
+                        'arvo = { path = "../../Projects/arvo" }',
+                        %(arvo = { path = "#{Formula["arvo"].opt_libexec}" })
+
+              (bin/"mosh").write_env_script libexec/"bin/mosh",
+                MOSH_HOME: libexec,
+                MO: Formula["mo"].opt_bin/"mo"
+
+              doc.install "README.md", "LICENSE"
+            end
+
+            test do
+              assert_match "mosh", shell_output("#{bin}/mosh --version")
+              assert_match "Mosh Doctor Report", shell_output("#{bin}/mosh doctor")
+              system Formula["mo"].opt_bin/"mo", "check", opt_libexec/"src/main.mo"
+            end
+          end
+          """
+          rendered = (
+              template
+              .replace("__VERSION__", version)
+              .replace("__TAG__", tag)
+              .replace("__MAC_SHA__", mac_sha)
+              .replace("__LIN_SHA__", lin_sha)
+              .replace("__SRC_SHA__", src_sha)
+          )
+          pathlib.Path("tap/Formula/mosh.rb").write_text(rendered, encoding="utf-8")
+          PY
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c tap/Formula/mosh.rb
+          fi
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/mosh.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "mosh ${VERSION}"
+          git push origin main

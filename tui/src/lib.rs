@@ -213,7 +213,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
             println!(
                 "Mosh daemon listening on http://127.0.0.1:{port} (Web UI: http://127.0.0.1:{port}/app)"
             );
-            let mut cmd = Command::new("mo");
+            let mut cmd = Command::new(daemon::mo_binary());
             cmd.current_dir(mosh_home)
                 .args(["serve", main_mo.to_string_lossy().as_ref()])
                 .args(["--port", &port.to_string()])
@@ -242,11 +242,22 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
 /// Checks local installation health (`mo`, `rust-analyzer`, `node`, `git`, `.mosh/state.modb`).
 #[must_use]
 pub fn run_doctor(workspace: &Path) -> String {
-    let tools = ["mo", "cargo", "rust-analyzer", "node", "git"];
+    let mo_bin = daemon::mo_binary();
+    let mo_found = Command::new(&mo_bin)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     let mut lines = vec![
         "Mosh Doctor Report".to_string(),
         "==================".to_string(),
+        format!(
+            "  {:<15} : {}",
+            "mo",
+            if mo_found { "OK" } else { "MISSING" }
+        ),
     ];
+    let tools = ["cargo", "rust-analyzer", "node", "git"];
     for bin in tools {
         let found = Command::new(bin)
             .arg("--version")

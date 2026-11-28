@@ -39,6 +39,21 @@ Reproduce locally:
 python3 scripts/benchmark_roi.py
 ```
 
+## Install (Homebrew)
+
+```bash
+brew tap robertguss/tap
+brew install mosh
+```
+
+Or install directly without tapping first:
+
+```bash
+brew install robertguss/tap/mosh
+```
+
+*(Depends on `robertguss/tap/mo`, `robertguss/tap/modb`, and `robertguss/tap/arvo`, installed automatically. Prebuilt archives ship for Apple Silicon macOS and `x86_64` Linux; Intel macOS, ARM Linux, and `--HEAD` build from source with Rust + Node.)*
+
 ## Quick Start
 
 Save an API key once (stored owner-only at `~/.config/mosh/env`, mode `0600`) or export `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY`:

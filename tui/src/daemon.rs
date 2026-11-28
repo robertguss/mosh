@@ -49,7 +49,7 @@ impl EphemeralDaemon {
             .open(&log_path)?;
         let log_stderr = log_stdout.try_clone()?;
 
-        let mut cmd = Command::new("mo");
+        let mut cmd = Command::new(mo_binary());
         cmd.current_dir(mosh_home)
             .args(["serve", main_mo.to_string_lossy().as_ref()])
             .args(["--port", "0", "--bind", "127.0.0.1"])
@@ -258,6 +258,22 @@ pub fn provider_env_var(provider: &str) -> &'static str {
     }
 }
 
+/// Resolves the `mo` compiler/runtime executable path from an optional `$MO` override.
+#[must_use]
+pub fn resolve_mo_binary_from(override_val: Option<&str>) -> PathBuf {
+    override_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("mo"))
+}
+
+/// Returns the configured `mo` executable path (`$MO` if set and non-empty, else `"mo"`).
+#[must_use]
+pub fn mo_binary() -> PathBuf {
+    resolve_mo_binary_from(env::var("MO").ok().as_deref())
+}
+
 /// Parses `--ready-file` JSON produced by `mo serve`.
 pub fn parse_ready_url(raw: &str) -> Result<String, MoshError> {
     let v: Value = serde_json::from_str(raw)?;
@@ -324,5 +340,15 @@ mod tests {
             parse_ready_url("{\"bind\":\"127.0.0.1\",\"port\":7722}").unwrap(),
             "http://127.0.0.1:7722"
         );
+    }
+
+    #[test]
+    fn resolves_mo_binary_from_env_override_or_default() {
+        assert_eq!(
+            resolve_mo_binary_from(Some("/opt/homebrew/opt/mo/bin/mo")),
+            PathBuf::from("/opt/homebrew/opt/mo/bin/mo")
+        );
+        assert_eq!(resolve_mo_binary_from(Some("   ")), PathBuf::from("mo"));
+        assert_eq!(resolve_mo_binary_from(None), PathBuf::from("mo"));
     }
 }
