@@ -2,12 +2,26 @@
 module Main
 use Daemon.Server
 use Daemon.Worker
+use Interop.McpServer
+use Web.Routes
 
 api
   port 7700
+  static "/assets" from "web/frontend/dist/assets"
 
   get "/health" Server.health
   get "/api/orient" Server.orient
+  post "/mcp" McpServer.handle_mcp
+
+  scope "/app"
+    get "" Routes.sessions_index
+    get "/sessions/:id" Routes.session_show
+    get "/sessions/:id/sse" Routes.session_sse_feed
+    get "/recon" Routes.recon_index
+    get "/worlds" Routes.worlds_index
+    get "/search" Routes.search_memories
+    get "/backup" Routes.export_verified_backup
+  end
 
   scope "/api/sessions"
     get "" Server.list_sessions
@@ -33,4 +47,7 @@ api
   status Server.ApiNotFound(_) = 404
   status Server.ApiConflict(_) = 409
   status Server.ApiStorageFailed(_) = 500
+  status Routes.WebUnauthorized(_) = 401
+  status Routes.WebNotFound(_) = 404
+  status Routes.WebStorageErr(_) = 500
 end
