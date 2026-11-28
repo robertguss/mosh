@@ -1,0 +1,10 @@
+.mosh/
+build/
+target/
+tui/target/
+web/frontend/node_modules/
+web/frontend/dist/
+*.bc
+*.tmp
+*.db
+.DS_Store

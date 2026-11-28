@@ -1,0 +1,7 @@
+[package]
+name = "mosh-tests"
+version = "0.1.0"
+
+[dependencies]
+mosh = { path = ".." }
+modb = { path = "../../modb" }

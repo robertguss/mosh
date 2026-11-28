@@ -1,0 +1,290 @@
+## Shared domain types across Mosh store, security, providers, context engine, and runner.
+module Types
+expose ProviderKind(..),
+ModelSpec(..),
+Role(..),
+ToolCall(..),
+ToolResult(..),
+TurnMessage(..),
+TrustLevel(..),
+SessionStatus(..),
+SessionConfig(..),
+SessionMeta(..),
+TurnEvent(..),
+TokenUsage(..),
+CostBreakdown(..),
+OffloadedBlob(..),
+FolioEntry(..),
+InboxKind(..),
+InboxStatus(..),
+InboxItem(..),
+McpServerPin(..),
+AgentStepOutcome(..),
+provider_to_text,
+provider_from_text,
+trust_level_rank,
+trust_level_max,
+role_to_text,
+empty_usage,
+add_usage
+
+## Supported LLM wire API providers.
+enum ProviderKind
+  AnthropicApi
+  GeminiApi
+  OpenAiCompatApi
+end
+
+fn provider_to_text(p: ProviderKind) : Text
+  case p
+    AnthropicApi: "anthropic"
+    GeminiApi: "gemini"
+    OpenAiCompatApi: "openai-compat"
+  end
+end
+
+fn provider_from_text(raw: Text) : Option(ProviderKind)
+  low = raw.trim.ascii_lowercase
+  if low == "anthropic"
+    Some(AnthropicApi)
+  else if low == "gemini"
+    Some(GeminiApi)
+  else if low == "openai-compat" or low == "openai" or low == "openrouter" or low == "deepseek"
+    Some(OpenAiCompatApi)
+  else
+    None
+  end
+end
+
+## Provider, endpoint base URL, API model identifier, and context limits.
+struct ModelSpec
+  provider: ProviderKind
+  base_url: Text
+  model_id: Text
+  secret_env_name: Text
+  max_output_tokens: Int
+  context_window: Int
+end
+
+## Conversation message role across provider adapters.
+enum Role
+  System
+  User
+  Assistant
+  Tool
+end
+
+fn role_to_text(r: Role) : Text
+  case r
+    System: "system"
+    User: "user"
+    Assistant: "assistant"
+    Tool: "tool"
+  end
+end
+
+## Requested tool invocation emitted by an LLM turn.
+struct ToolCall
+  id: Text
+  name: Text
+  arguments_json: Text
+end
+
+## Structured result returned from tool execution back to the conversation.
+struct ToolResult
+  call_id: Text
+  name: Text
+  output: Text
+  error?: Bool
+  offload_ref: Option(Text)
+  tainted?: Bool
+end
+
+## Single normalized message in a session thread (tool calls/results stored inline).
+struct TurnMessage
+  role: Role
+  text: Text
+  tool_calls: List(ToolCall)
+  tool_result: Option(ToolResult)
+  tainted?: Bool
+  cache_control: Option(Text)
+end
+
+## Security trust tier tracked across reads, tool outputs, and context virtualization.
+enum TrustLevel
+  Owner
+  VerifiedCode
+  UntrustedExternal
+end
+
+fn trust_level_rank(t: TrustLevel) : Int
+  case t
+    Owner: 0
+    VerifiedCode: 1
+    UntrustedExternal: 2
+  end
+end
+
+fn trust_level_max(a: TrustLevel, b: TrustLevel) : TrustLevel
+  if trust_level_rank(a) >= trust_level_rank(b): a else: b
+end
+
+## Session lifecycle status.
+enum SessionStatus
+  Idle
+  Running
+  WaitingApproval
+  Completed
+  SessionFailed(reason: Text)
+end
+
+## Session runtime & dual-model routing configuration.
+struct SessionConfig
+  workspace_root: Text
+  root_model: ModelSpec
+  sub_model: ModelSpec
+  uniforms: List(Text)
+  max_cost_usd: Decimal
+  rlm_sub_budget_usd: Decimal
+  strict_sandbox?: Bool
+end
+
+## Summary metadata persisted for each coding session in MoDB.
+struct SessionMeta
+  id: Text
+  title: Text
+  config: SessionConfig
+  status: SessionStatus
+  world_id: Option(Text)
+  parent_session_id: Option(Text)
+  total_input_tokens: Int
+  total_output_tokens: Int
+  total_cache_read_tokens: Int
+  total_cache_write_tokens: Int
+  total_cost_usd: Decimal
+  turn_count: Int
+  created_at: Time
+  updated_at: Time
+end
+
+## Per-call token accounting reported by providers (128-bit exact cost computed separately).
+struct TokenUsage
+  input_tokens: Int
+  output_tokens: Int
+  cache_read_tokens: Int
+  cache_write_tokens: Int
+end
+
+fn empty_usage() : TokenUsage
+  TokenUsage(input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0)
+end
+
+fn add_usage(a: TokenUsage, b: TokenUsage) : TokenUsage
+  TokenUsage(
+    input_tokens: a.input_tokens + b.input_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+    cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+    cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens
+  )
+end
+
+## Exact 128-bit `Decimal` dollar breakdown per provider request.
+struct CostBreakdown
+  input_usd: Decimal
+  output_usd: Decimal
+  cache_read_usd: Decimal
+  cache_write_usd: Decimal
+  total_usd: Decimal
+  cache_hit_ratio_pct: Decimal
+end
+
+## Immutable session turn event stored in `_mosh_turns` and indexed in `_mosh_events`.
+struct TurnEvent
+  session_id: Text
+  seq: Int
+  kind: Text
+  summary: Text
+  payload_json: Text
+  tokens: TokenUsage
+  cost_usd: Decimal
+  tainted?: Bool
+  created_at: Time
+end
+
+## Offloaded large tool/file output stored losslessly in MoDB (`mosh_blobs`).
+struct OffloadedBlob
+  ref_id: Text
+  session_id: Text
+  tool_name: Text
+  sha256_hex: Text
+  byte_count: Int
+  line_count: Int
+  content: Text
+  outline: Text
+  tainted?: Bool
+  created_at: Time
+end
+
+## Deterministic 0-LLM span summary produced by `Context.Folio` (immune to Compaction Laundering).
+struct FolioEntry
+  id: Text
+  session_id: Text
+  span_start_seq: Int
+  span_end_seq: Int
+  files_touched: List(Text)
+  tools_used: List(Text)
+  errors_seen: List(Text)
+  decisions_linked: List(Text)
+  blob_refs: List(Text)
+  preserved_untrusted_warning?: Bool
+  rendered_summary: Text
+  created_at: Time
+end
+
+## Durable queue/steer delivery mode (`InboxKind`).
+enum InboxKind
+  Queue
+  Steer
+end
+
+## Lifecycle status of a durable user/subagent inbox message.
+enum InboxStatus
+  Pending
+  Claimed
+  Delivered
+  InboxFailed(reason: Text)
+end
+
+## Durable inbox entry stored in MoDB so queued prompts survive crashes.
+struct InboxItem
+  id: Text
+  session_id: Text
+  kind: InboxKind
+  sender: Text
+  body: Text
+  status: InboxStatus
+  seq: Int
+  created_at: Time
+  updated_at: Time
+end
+
+## Cryptographically pinned MCP server tool definition (rug-pull detection via SHA-256).
+struct McpServerPin
+  server_id: Text
+  transport: Text
+  manifest_sha256: Text
+  tool_names: List(Text)
+  approved?: Bool
+  approved_by: Text
+  updated_at: Time
+end
+
+## Outcome returned by one agent turn step in `Runner.Loop`.
+enum AgentStepOutcome
+  Finished(reply: Text, usage: TokenUsage, cost: CostBreakdown)
+  Continued(tool_count: Int, usage: TokenUsage, cost: CostBreakdown)
+  StoppedBudget(spent_usd: Decimal, limit_usd: Decimal)
+  BlockedSecurity(reason: Text)
+  PausedDiscovery(new_files: List(Text))
+  FailedStep(reason: Text)
+end
