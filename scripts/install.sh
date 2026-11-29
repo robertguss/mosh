@@ -22,7 +22,7 @@ Options:
   --mo-version TAG      Pin mo release tag (e.g. v0.4.2 or 0.4.2)
   --modb-version TAG    Pin modb release tag (e.g. v0.9.0 or 0.9.0)
   --arvo-version TAG    Pin arvo release tag (e.g. v0.6.1 or 0.6.1)
-  --mosh-version TAG    Pin mosh release tag (e.g. v0.2.0 or 0.2.0)
+  --mosh-version TAG    Pin mosh release tag (e.g. v0.3.0 or 0.3.0)
   -h, --help            Show this help
 EOF
 }
