@@ -1,6 +1,6 @@
 # Mosh
 
-Minimal, deterministic-first AI coding agent harness built natively on **[Mo](https://github.com/robertguss/mo)** (`mo 0.3.0`), **[MoDB](https://github.com/robertguss/modb)** (`modb 0.9.0`), **[Arvo](https://github.com/robertguss/arvo)** (`arvo v1`), and a pure safe Rust TUI/CLI (`#![forbid(unsafe_code)]`).
+Minimal, deterministic-first AI coding agent harness built natively on **[Mo](https://github.com/robertguss/mo)** (`mo 0.4.2`), **[MoDB](https://github.com/robertguss/modb)** (`modb 0.9.0`), **[Arvo](https://github.com/robertguss/arvo)** (`arvo v1`), and a pure safe Rust TUI/CLI (`#![forbid(unsafe_code)]`).
 
 Mosh treats LLM tokens as scarce judgment bandwidth: deterministic code indexing, SHA-256 delta skipping, bounded line slicing, automatic format/check/test loops, 0-LLM span folding, and cache-prefix gating all run outside the model before a single completion is billed.
 
@@ -16,8 +16,9 @@ Mosh treats LLM tokens as scarce judgment bandwidth: deterministic code indexing
   - Folds completed spans with **zero LLM calls** via `Context.Folio`, cryptographically preserving `SECURITY_PINNED` / untrusted warnings so compaction never launders taint.
   - Anchors immutable system/tool prefixes (`CachePhysics`) and gates turns against exact 128-bit `Decimal` session USD budgets.
 - **Multi-Turn Autonomous Daemon (`mo serve`):** `Runner.Loop` rehydrates full `mosh_messages` history and executes bounded multi-step tool loops (`run_until_paused`), drained continuously by `Daemon.Worker`.
-- **Two-Tier Speculation & Mo-RLM:** Tier-1 file checkpoints, Tier-2 speculative `Modb.World` + git/directory projections with atomic Land/Drop and `Modb.Replay` selective undo, plus sandboxed recursive `sub_lm_query` (`Rlm.Engine`).
-- **Multi-Provider Cache-Aware Streaming:** Native SSE clients for Anthropic, Gemini, and OpenAI-compatible endpoints (OpenRouter, DeepSeek, xAI, Ollama/llama.cpp, OpenAI) with prompt-cache metrics.
+- **Two-Tier Speculation & Mo-RLM:** Tier-1 pre-edit checkpoints (`/undo` & `world(action="undo")`), Tier-2 speculative `Modb.World` + git/directory projections with atomic Land/Drop and `Modb.Replay` selective undo, plus sandboxed recursive `sub_lm` queries and `mo sandbox-run` scripts (`ctx_query`).
+- **Live Streaming & Multi-Provider Prompt Caching:** Real-time token deltas (`mosh.token.delta`), tool progress (`mosh.tool.start`/`mosh.tool.done`), and step telemetry streamed live over `mo serve` SSE to TUI, `mosh -p`, and the React companion UI, backed by pinned session Recon PEEK prompts and rolling Anthropic ephemeral `cache_control` breakpoints.
+- **Seamless Governance Auto-Loading:** Discovering `AGENTS.md` / `SKILL.md` in touched paths automatically injects redacted instructions into context without pausing the turn.
 - **Pure Safe Rust TUI/CLI & Arvo Companion UI:** 5-panel Ratatui TUI with live chunked SSE streaming and `Last-Event-ID` reconnects (`tui/`), paired with an Arvo Inertia v2 + React companion web UI (`web/frontend/`), Streamable HTTP MCP (`POST /mcp`), Mobrowse JSON-RPC bridge, and ACP adapters.
 
 ## Security Model
@@ -54,6 +55,14 @@ brew install robertguss/tap/mosh
 
 *(Depends on `robertguss/tap/mo`, `robertguss/tap/modb`, and `robertguss/tap/arvo`, installed automatically. Prebuilt archives ship for Apple Silicon macOS and `x86_64` Linux; Intel macOS, ARM Linux, and `--HEAD` build from source with Rust + Node.)*
 
+### Standalone Installer (Linux / macOS without Homebrew)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robertguss/mosh/main/scripts/install.sh | sh
+```
+
+Installs SHA-256-verified `mo`, `modb`, `arvo`, and `mosh` into `~/.local/bin` and `~/.local/share` (supports `--prefix DIR`, `--skip-mo`, and `--*-version TAG`).
+
 ## Quick Start
 
 Save an API key once (stored owner-only at `~/.config/mosh/env`, mode `0600`) or export `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY`:
@@ -76,9 +85,10 @@ mosh -p "Inspect src/ and fix the failing test"
 ```
 
 Inside the interactive chat TUI:
-- Press `Enter` to send a prompt, or type `/steer <note>` to inject a mid-turn correction
-- Commands: `/index`, `/refresh`, `/web` (Arvo Companion URL), `/clear`, `/quit`
-- Scroll chat with `Up` / `Down` / `PageUp` / `PageDown`, switch panels with `Tab`, exit with `Esc` or `Ctrl+C`
+- Press `Enter` to send a prompt (`Shift+Enter`, `Alt+Enter`, or trailing `\` for multi-line prompts)
+- Commands: `/help`, `/sessions`, `/model <id|provider/id>`, `/undo [checkpoint]`, `/steer <note>`, `/index`, `/refresh`, `/web`, `/clear`, `/quit`
+- Input editing: `Left`/`Right`/`Home`/`End`/`Ctrl+A`/`Ctrl+E`/`Ctrl+W`/`Ctrl+U` + `Up`/`Down` prompt history
+- Worlds panel (`Tab` to `3. Worlds`): `Up`/`Down` select, `l` Land, `d` Drop; `PageUp`/`PageDown` scroll Chat; `Esc` / `Ctrl+C` exit
 
 Optional standalone daemon & utility commands:
 
@@ -114,10 +124,15 @@ npm run build
 | `POST /api/index` | `Files` + `Command` | Runs `Recon.Crawler` across workspace sources & publishes `mosh.recon.indexed` SSE |
 | `GET /api/sessions` | `ReadFiles`-only | Lists persisted sessions |
 | `POST /api/sessions` | `Files` | Creates a session in `.mosh/state.modb` |
+| `POST /api/sessions/:id/config` | `Files` | Updates session root model / provider (`mosh.session.updated` SSE) |
+| `GET /api/sessions/:id/checkpoints` | `ReadFiles`-only | Lists Tier-1 SHA-256 pre-edit checkpoints for the session |
+| `POST /api/sessions/:id/undo` | `Files` | Restores explicit or latest Tier-1 checkpoint (`mosh.checkpoint.undone` SSE) |
 | `GET /api/sessions/:id/events` | `ReadFiles`-only | Lists persisted session `TurnEvent` records |
-| `GET /api/sessions/:id/stream` | `ReadFiles`-only | Live chunked WHATWG SSE stream honoring `Last-Event-ID` catchup |
+| `GET /api/sessions/:id/messages` | `ReadFiles`-only | Lists persisted session `TurnMessage` history |
+| `GET /api/sessions/:id/stream` | `ReadFiles`-only | Live chunked WHATWG SSE stream (`mosh.token.delta`, `mosh.tool.*`, `mosh.turn`) honoring `Last-Event-ID` |
 | `POST /api/sessions/:id/inbox` | `Files` | Enqueues `steer` or `queue` prompt and emits `mosh.inbox` SSE |
-| `POST /api/sessions/:id/run` | `Files` + `Network` + `Env` | Executes multi-step agent turn synchronously & emits `mosh.turn.done` SSE |
+| `POST /api/sessions/:id/run` | `Files` + `Network` + `Env` | Executes multi-step agent turn synchronously & streams live SSE deltas |
+| `POST /internal/sse` | `Env` | Authenticated loopback-only live SSE broadcast bridge for `mo serve` workers |
 | `GET /api/worlds` | `ReadFiles`-only | Lists speculative worlds & workspace projections |
 | `POST /api/worlds/:id/land` | `Files` + `Command` | Atomically lands speculative world changes & emits `mosh.world.landed` SSE |
 | `POST /api/worlds/:id/drop` | `Files` + `Command` | Discards speculative world cleanly & emits `mosh.world.dropped` SSE |
@@ -137,7 +152,7 @@ mo format $(find src tests -name '*.mo' | sort)
 mo check src/main.mo
 
 # 2. All Mo verification suites + 500-seed statechart chaos simulator
-for t in tests/test-wave1.mo tests/test-wave2.mo tests/test-wave3.mo tests/test-wave4.mo tests/test-wave5.mo tests/test-sim-statechart.mo; do
+for t in tests/test-wave1.mo tests/test-wave2.mo tests/test-wave3.mo tests/test-wave4.mo tests/test-wave5.mo tests/test-wave6.mo tests/test-sim-statechart.mo; do
   mo test "$t"
 done
 

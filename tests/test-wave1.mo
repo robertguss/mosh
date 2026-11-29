@@ -419,8 +419,12 @@ test "durable inbox prioritizes Steer ahead of Queue and runner loop executes st
   cmd = Command.fake(Command.replies([]))
 
   (_db_after, st_after, outcome) = Loop.run_step(db, st0, net, files, cmd, vault, false, now)
-  assert outcome is PausedDiscovery(new_files: disc)
-  assert disc.contains?("sub/AGENTS.md")
+  assert outcome is Continued(tool_count: 1, usage: _, cost: _)
+  assert st_after.seen_governance.contains?("sub/AGENTS.md")
+  assert st_after.messages.any?(
+    fn(m) m.text.contains?("[GOVERNANCE AUTO-LOADED: sub/AGENTS.md]") and
+      m.text.contains?("Special test invariant.") end
+  )
   assert st_after.total_usage.cache_read_tokens == 450
   assert Ledger.verify_all(_db_after) is Ok(_)
   assert Client.choose_model(cfg, true).model_id == "gemini-2.5-flash"

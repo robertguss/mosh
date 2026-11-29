@@ -1,5 +1,7 @@
 //! Pure state reducer driving the Mosh TUI chat workbench without side effects.
 
+use serde_json::Value;
+
 use crate::client::{SessionMessageDto, SessionSummary, TurnEventDto, WorldDto};
 use crate::sse::SseFrame;
 
@@ -16,6 +18,32 @@ pub enum ActivePanel {
     Input,
 }
 
+/// Live in-flight tool execution telemetry displayed in Panel 1 during turns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveToolStatus {
+    /// Model-issued tool call ID.
+    pub call_id: String,
+    /// Tool name (`orient`, `symbol`, `edit`, ...).
+    pub name: String,
+    /// Short JSON argument preview.
+    pub args_preview: String,
+    /// Whether tool execution finished.
+    pub done: bool,
+    /// Whether completed tool execution succeeded.
+    pub ok: bool,
+    /// Short result preview once `done == true`.
+    pub summary: String,
+}
+
+/// Interactive `/sessions` picker modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsPickerState {
+    /// Available persisted sessions loaded from daemon.
+    pub items: Vec<SessionSummary>,
+    /// Currently highlighted index inside `items`.
+    pub selected: usize,
+}
+
 /// Pure application state rendered into Ratatui's panels.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -23,6 +51,8 @@ pub struct AppState {
     pub daemon_url: String,
     /// Attached session identifier.
     pub session_id: String,
+    /// Active provider identifier (`anthropic`, `gemini`, `openai-compat`).
+    pub provider_id: String,
     /// Active model identifier shown in telemetry bar.
     pub model_id: String,
     /// Chronological persisted conversation messages.
@@ -33,6 +63,8 @@ pub struct AppState {
     pub orient_peek: String,
     /// Active speculative worlds / projections.
     pub worlds: Vec<WorldDto>,
+    /// Selected row index inside Panel 3 Worlds.
+    pub selected_world: usize,
     /// Current exact-decimal cost readout.
     pub spent_usd: String,
     /// Cumulative input tokens.
@@ -51,10 +83,22 @@ pub struct AppState {
     pub busy: bool,
     /// Prompt currently in-flight before `mosh_messages` reloads.
     pub pending_user_prompt: Option<String>,
+    /// Live streamed assistant tokens accumulated during an active step.
+    pub streaming_buf: String,
+    /// Live in-flight & completed tool calls during the active turn.
+    pub active_tools: Vec<LiveToolStatus>,
     /// Lines scrolled upward from the bottom of the chat view (`0` = pinned to newest).
     pub scroll_from_bottom: u16,
-    /// Current command input buffer.
+    /// Current multi-line command input buffer.
     pub input_buf: String,
+    /// Unicode scalar (`char`) offset of the cursor inside `input_buf`.
+    pub input_cursor: usize,
+    /// Previously submitted prompts for Up/Down history recall.
+    pub input_history: Vec<String>,
+    /// Active history cursor (`None` when editing fresh input).
+    pub history_idx: Option<usize>,
+    /// Optional interactive `/sessions` modal overlay.
+    pub sessions_modal: Option<SessionsPickerState>,
     /// Active UI focus panel.
     pub focus: ActivePanel,
     /// Non-blocking status notification line.
@@ -68,11 +112,13 @@ impl AppState {
         Self {
             daemon_url: "http://127.0.0.1:7700".to_string(),
             session_id: session_id.to_string(),
+            provider_id: "anthropic".to_string(),
             model_id: "claude-sonnet-4-5".to_string(),
             messages: Vec::new(),
             events: Vec::new(),
             orient_peek: "[PEEK ORIENTATION MAP]\nIndexing workspace...".to_string(),
             worlds: Vec::new(),
+            selected_world: 0,
             spent_usd: "0.0000".to_string(),
             input_tokens: 0,
             output_tokens: 0,
@@ -82,11 +128,16 @@ impl AppState {
             sse_connected: false,
             busy: false,
             pending_user_prompt: None,
+            streaming_buf: String::new(),
+            active_tools: Vec::new(),
             scroll_from_bottom: 0,
             input_buf: String::new(),
+            input_cursor: 0,
+            input_history: Vec::new(),
+            history_idx: None,
+            sessions_modal: None,
             focus: ActivePanel::Input,
-            status_line: "Enter=send | /steer /index /web /quit | Up/Down=scroll | Tab=panel"
-                .to_string(),
+            status_line: "Enter=send | /help /sessions /model /undo /steer /quit".to_string(),
         }
     }
 
@@ -101,6 +152,14 @@ impl AppState {
         if let Some(mid) = sess.model_id() {
             self.model_id = mid.to_string();
         }
+        if let Some(prov) = sess
+            .config
+            .get("root_model")
+            .and_then(|m| m.get("provider"))
+            .and_then(Value::as_str)
+        {
+            self.provider_id = prov.to_string();
+        }
     }
 
     /// Rotates focus deterministically across panels.
@@ -111,6 +170,194 @@ impl AppState {
             ActivePanel::Worlds => ActivePanel::Input,
             ActivePanel::Input => ActivePanel::Chat,
         };
+    }
+
+    /// Clamps `input_cursor` to `input_buf.chars().count()`.
+    #[must_use]
+    pub fn char_count(&self) -> usize {
+        self.input_buf.chars().count()
+    }
+
+    /// Translates a char offset into a UTF-8 byte index in `input_buf`.
+    #[must_use]
+    pub fn char_to_byte_idx(&self, char_idx: usize) -> usize {
+        self.input_buf
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.input_buf.len(), |(idx, _)| idx)
+    }
+
+    /// Replaces the full input buffer and moves cursor to the end.
+    pub fn set_input(&mut self, text: &str) {
+        self.input_buf = text.to_string();
+        self.input_cursor = self.char_count();
+    }
+
+    /// Inserts one character at `input_cursor` without breaking UTF-8 boundaries.
+    pub fn insert_char(&mut self, c: char) {
+        let clamped = self.input_cursor.min(self.char_count());
+        let byte_idx = self.char_to_byte_idx(clamped);
+        self.input_buf.insert(byte_idx, c);
+        self.input_cursor = clamped + 1;
+        self.history_idx = None;
+    }
+
+    /// Inserts a newline at `input_cursor` for multi-line prompts.
+    pub fn insert_newline(&mut self) {
+        self.insert_char('\n');
+    }
+
+    /// Deletes the character immediately before `input_cursor`.
+    pub fn backspace(&mut self) {
+        let clamped = self.input_cursor.min(self.char_count());
+        if clamped == 0 {
+            self.input_cursor = 0;
+            return;
+        }
+        let start = self.char_to_byte_idx(clamped - 1);
+        let end = self.char_to_byte_idx(clamped);
+        self.input_buf.replace_range(start..end, "");
+        self.input_cursor = clamped - 1;
+        self.history_idx = None;
+    }
+
+    /// Deletes the character at `input_cursor` (`Delete` key).
+    pub fn delete_char(&mut self) {
+        let count = self.char_count();
+        let clamped = self.input_cursor.min(count);
+        if clamped >= count {
+            return;
+        }
+        let start = self.char_to_byte_idx(clamped);
+        let end = self.char_to_byte_idx(clamped + 1);
+        self.input_buf.replace_range(start..end, "");
+        self.input_cursor = clamped;
+        self.history_idx = None;
+    }
+
+    /// Moves `input_cursor` left by one Unicode scalar.
+    pub fn move_left(&mut self) {
+        let clamped = self.input_cursor.min(self.char_count());
+        self.input_cursor = clamped.saturating_sub(1);
+    }
+
+    /// Moves `input_cursor` right by one Unicode scalar.
+    pub fn move_right(&mut self) {
+        let count = self.char_count();
+        self.input_cursor = (self.input_cursor + 1).min(count);
+    }
+
+    /// Moves `input_cursor` to the start of input (`Home` / `Ctrl+A`).
+    pub fn move_home(&mut self) {
+        self.input_cursor = 0;
+    }
+
+    /// Moves `input_cursor` to the end of input (`End` / `Ctrl+E`).
+    pub fn move_end(&mut self) {
+        self.input_cursor = self.char_count();
+    }
+
+    /// Deletes the previous whitespace-delimited word before `input_cursor` (`Ctrl+W`).
+    pub fn delete_word_left(&mut self) {
+        let clamped = self.input_cursor.min(self.char_count());
+        if clamped == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input_buf.chars().take(clamped).collect();
+        let mut idx = chars.len();
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        let start = self.char_to_byte_idx(idx);
+        let end = self.char_to_byte_idx(clamped);
+        self.input_buf.replace_range(start..end, "");
+        self.input_cursor = idx;
+        self.history_idx = None;
+    }
+
+    /// Clears text from the start of input up to `input_cursor` (`Ctrl+U`).
+    pub fn clear_to_line_start(&mut self) {
+        let clamped = self.input_cursor.min(self.char_count());
+        if clamped == 0 {
+            return;
+        }
+        let end = self.char_to_byte_idx(clamped);
+        self.input_buf.replace_range(0..end, "");
+        self.input_cursor = 0;
+        self.history_idx = None;
+    }
+
+    /// Records a submitted non-empty prompt into history (deduplicating consecutive entries).
+    pub fn push_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.input_history.last().map(String::as_str) != Some(trimmed) {
+            self.input_history.push(trimmed.to_string());
+        }
+        self.history_idx = None;
+    }
+
+    /// Recalls older prompt from `input_history`.
+    pub fn history_prev(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let next_idx = match self.history_idx {
+            None => self.input_history.len() - 1,
+            Some(i) => i.saturating_sub(1),
+        };
+        self.history_idx = Some(next_idx);
+        if let Some(item) = self.input_history.get(next_idx).cloned() {
+            self.set_input(&item);
+        }
+    }
+
+    /// Recalls newer prompt from `input_history`, clearing when past newest.
+    pub fn history_next(&mut self) {
+        let Some(cur) = self.history_idx else {
+            return;
+        };
+        if cur + 1 < self.input_history.len() {
+            let next_idx = cur + 1;
+            self.history_idx = Some(next_idx);
+            if let Some(item) = self.input_history.get(next_idx).cloned() {
+                self.set_input(&item);
+            }
+        } else {
+            self.history_idx = None;
+            self.set_input("");
+        }
+    }
+
+    /// Clears `input_buf` and returns its trimmed string, resetting cursor.
+    pub fn take_input(&mut self) -> String {
+        let out = self.input_buf.trim().to_string();
+        self.input_buf.clear();
+        self.input_cursor = 0;
+        self.history_idx = None;
+        out
+    }
+
+    /// Computes `(row, col)` character coordinates of `input_cursor` inside `input_buf`.
+    #[must_use]
+    pub fn cursor_row_col(&self) -> (usize, usize) {
+        let clamped = self.input_cursor.min(self.char_count());
+        let mut row = 0usize;
+        let mut col = 0usize;
+        for ch in self.input_buf.chars().take(clamped) {
+            if ch == '\n' {
+                row += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (row, col)
     }
 
     /// Merges a received `TurnEventDto` idempotently (updating monotonic taint flag).
@@ -131,9 +378,121 @@ impl AppState {
                     self.push_event(ev);
                 }
             }
+            Some("mosh.token.delta") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                    && let Some(delta) = v.get("delta").and_then(Value::as_str)
+                {
+                    self.streaming_buf.push_str(delta);
+                }
+            }
+            Some("mosh.tool.start") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let call_id = v
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = v
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args_preview = v
+                        .get("args_preview")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.active_tools.push(LiveToolStatus {
+                        call_id,
+                        name: name.clone(),
+                        args_preview,
+                        done: false,
+                        ok: true,
+                        summary: String::new(),
+                    });
+                    self.status_line = format!("Running tool: {name}...");
+                }
+            }
+            Some("mosh.tool.done") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let call_id = v.get("call_id").and_then(Value::as_str).unwrap_or("");
+                    let name = v.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let tainted = v.get("tainted").and_then(Value::as_bool).unwrap_or(false);
+                    let summary = v
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if tainted {
+                        self.tainted = true;
+                    }
+                    if let Some(entry) = self
+                        .active_tools
+                        .iter_mut()
+                        .rev()
+                        .find(|t| (!call_id.is_empty() && t.call_id == call_id) || !t.done)
+                    {
+                        entry.done = true;
+                        entry.ok = ok;
+                        entry.summary.clone_from(&summary);
+                    } else {
+                        self.active_tools.push(LiveToolStatus {
+                            call_id: call_id.to_string(),
+                            name: name.to_string(),
+                            args_preview: String::new(),
+                            done: true,
+                            ok,
+                            summary,
+                        });
+                    }
+                }
+            }
+            Some("mosh.governance.loaded") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                    && let Some(arr) = v.get("files").and_then(Value::as_array)
+                {
+                    let names: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    if !names.is_empty() {
+                        self.status_line = format!("Auto-loaded governance: {}", names.join(", "));
+                    }
+                }
+            }
+            Some("mosh.step.done") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    if let Some(spent) = v.get("spent_usd").and_then(Value::as_str) {
+                        self.spent_usd = spent.to_string();
+                    }
+                    if let Some(n) = v.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = n;
+                    }
+                    if let Some(n) = v.get("output_tokens").and_then(Value::as_i64) {
+                        self.output_tokens = n;
+                    }
+                    if let Some(n) = v.get("cache_read_tokens").and_then(Value::as_i64) {
+                        self.cache_read_tokens = n;
+                    }
+                }
+                self.streaming_buf.clear();
+            }
+            Some("mosh.session.updated") => {
+                if let Ok(sess) = serde_json::from_str::<SessionSummary>(&frame.data) {
+                    self.apply_session(&sess);
+                    self.status_line = format!("Model updated: {}", self.model_id);
+                }
+            }
+            Some("mosh.checkpoint.undone") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                    && let Some(msg) = v.get("message").and_then(Value::as_str)
+                {
+                    self.status_line = msg.to_string();
+                }
+            }
             Some("mosh.turn.done") => {
                 self.busy = false;
                 self.pending_user_prompt = None;
+                self.streaming_buf.clear();
+                self.active_tools.clear();
                 self.status_line = "Turn completed".to_string();
             }
             Some("mosh.inbox") => {
@@ -176,43 +535,103 @@ mod tests {
     }
 
     #[test]
-    fn apply_sse_frame_handles_turn_both_taint_keys_and_status_events() {
+    fn apply_sse_frame_handles_streaming_tokens_tools_and_step_telemetry() {
         let mut app = AppState::new("s2");
-        app.apply_sse_frame(&SseFrame {
-            id: Some("1".into()),
-            event: Some("mosh.turn".into()),
-            data: "{\"session_id\":\"s2\",\"seq\":1,\"kind\":\"edit\",\"summary\":\"src/a.mo\",\"tainted\":true}".into(),
-        });
-        assert_eq!(app.events.len(), 1);
-        assert!(app.tainted);
-
-        app.apply_sse_frame(&SseFrame {
-            id: Some("2".into()),
-            event: Some("mosh.turn".into()),
-            data: "{\"seq\":2,\"kind\":\"verify_pass\",\"summary\":\"ok\",\"tainted?\":false}"
-                .into(),
-        });
-        assert_eq!(app.events.len(), 2);
+        app.busy = true;
 
         app.apply_sse_frame(&SseFrame {
             id: None,
-            event: Some("mosh.inbox".into()),
-            data: "{}".into(),
+            event: Some("mosh.token.delta".into()),
+            data: "{\"session_id\":\"s2\",\"step\":1,\"delta\":\"Hello \"}".into(),
         });
-        assert!(app.status_line.contains("inbox"));
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.token.delta".into()),
+            data: "{\"session_id\":\"s2\",\"step\":1,\"delta\":\"world!\"}".into(),
+        });
+        assert_eq!(app.streaming_buf, "Hello world!");
 
         app.apply_sse_frame(&SseFrame {
             id: None,
-            event: Some("mosh.recon.indexed".into()),
-            data: "{}".into(),
+            event: Some("mosh.tool.start".into()),
+            data: "{\"call_id\":\"c1\",\"name\":\"edit\",\"args_preview\":\"src/a.mo\"}".into(),
         });
-        assert!(app.status_line.contains("Recon"));
+        assert_eq!(app.active_tools.len(), 1);
+        assert!(!app.active_tools[0].done);
 
         app.apply_sse_frame(&SseFrame {
             id: None,
-            event: Some("mosh.world.landed".into()),
+            event: Some("mosh.tool.done".into()),
+            data: "{\"call_id\":\"c1\",\"name\":\"edit\",\"ok\":true,\"tainted\":false,\"summary\":\"edited src/a.mo\"}".into(),
+        });
+        assert!(app.active_tools[0].done);
+        assert_eq!(app.active_tools[0].summary, "edited src/a.mo");
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.governance.loaded".into()),
+            data: "{\"files\":[\"AGENTS.md\"]}".into(),
+        });
+        assert!(app.status_line.contains("AGENTS.md"));
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.step.done".into()),
+            data: "{\"spent_usd\":\"0.0123\",\"input_tokens\":1200,\"output_tokens\":45,\"cache_read_tokens\":1024}".into(),
+        });
+        assert_eq!(app.spent_usd, "0.0123");
+        assert_eq!(app.cache_read_tokens, 1024);
+        assert!(app.streaming_buf.is_empty());
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.turn.done".into()),
             data: "{}".into(),
         });
-        assert!(app.status_line.contains("landed"));
+        assert!(!app.busy);
+        assert!(app.active_tools.is_empty());
+    }
+
+    #[test]
+    fn cursor_editing_utf8_multiline_and_history_work_without_panics() {
+        let mut app = AppState::new("ed");
+        app.insert_char('h');
+        app.insert_char('é');
+        app.insert_char('y');
+        assert_eq!(app.input_buf, "héy");
+        assert_eq!(app.input_cursor, 3);
+
+        app.move_left();
+        app.insert_char('!');
+        assert_eq!(app.input_buf, "hé!y");
+        app.backspace();
+        assert_eq!(app.input_buf, "héy");
+        app.move_home();
+        app.delete_char();
+        assert_eq!(app.input_buf, "éy");
+        app.move_end();
+        app.insert_char(' ');
+        app.insert_char('z');
+        app.delete_word_left();
+        assert_eq!(app.input_buf, "éy ");
+        app.clear_to_line_start();
+        assert_eq!(app.input_buf, "");
+
+        app.push_history("first prompt");
+        app.push_history("second prompt");
+        app.history_prev();
+        assert_eq!(app.input_buf, "second prompt");
+        app.history_prev();
+        assert_eq!(app.input_buf, "first prompt");
+        app.history_next();
+        assert_eq!(app.input_buf, "second prompt");
+        app.history_next();
+        assert_eq!(app.input_buf, "");
+
+        app.insert_char('a');
+        app.insert_newline();
+        app.insert_char('b');
+        app.insert_char('c');
+        assert_eq!(app.cursor_row_col(), (1, 2));
     }
 }

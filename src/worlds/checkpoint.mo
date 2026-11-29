@@ -6,6 +6,7 @@ expose CheckpointError(..),
 to_text,
 capture_checkpoint,
 get_checkpoint,
+list_session_checkpoints,
 diff_checkpoint,
 undo_checkpoint
 use Context.Shaper
@@ -75,6 +76,16 @@ end
 
 fn get_checkpoint(db: Db, id: Text) : Result(Option(CheckpointRec), CheckpointError)
   Table.get(Ledger.store(db), Schema.checkpoints_table(), id).map_error(fn(te) CpTableErr(te) end)
+end
+
+fn list_session_checkpoints(db: Db, session_id: Text) : Result(List(CheckpointRec), CheckpointError)
+  rows = try Table.lookup(
+    Ledger.store(db),
+    Schema.checkpoints_table(),
+    Schema.checkpoints_by_session_index(),
+    session_id
+  ).map_error(fn(te) CpTableErr(te) end)
+  Ok(rows.map(fn(p) p.1 end).sort_by(fn(cp) cp.id end))
 end
 
 fn diff_checkpoint(db: Db, id: Text, files: Files) : Result(Text, CheckpointError)

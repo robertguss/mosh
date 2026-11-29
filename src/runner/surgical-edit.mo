@@ -3,7 +3,10 @@
 ## runs optional `format -> check -> test` uniform commands in 1 turn, and emits a compact
 ## 3-line Impact & Linked-Decision Footer so models never re-read entire files unnecessarily.
 module Runner.SurgicalEdit
-expose SurgicalEditOutcome(..), format_impact_footer, apply_surgical_edit
+expose SurgicalEditOutcome(..),
+format_impact_footer,
+apply_surgical_edit,
+apply_surgical_edit_with_checkpoint
 use Command
 use Context.Shaper
 use Modb.Ledger{Db}
@@ -12,6 +15,7 @@ use Recon.Memory
 use Security.Confinement
 use Types{CoverageTag, coverage_to_text, memory_kind_to_text}
 use Uniforms.Registry
+use Worlds.Checkpoint
 
 enum SurgicalEditOutcome
   SurgicalEdited(db: Db, summary_with_footer: Text, verify_passed?: Bool)
@@ -72,8 +76,10 @@ fn run_uniform_pipeline(cmd: Command, rel_path: Text, u: Types.UniformSpec) : (B
   (true, logs.join(" -> "))
 end
 
-fn apply_surgical_edit(
+fn apply_surgical_edit_internal(
   db0: Db,
+  session_id: Text,
+  checkpoint_id_opt: Option(Text),
   files: Files,
   cmd: Command,
   raw_path: Text,
@@ -109,9 +115,18 @@ fn apply_surgical_edit(
     Ok(_): Unit
   end
 
-  var db = case Graph.index_file(db0, files, cmd, rel, now)
+  var db = case checkpoint_id_opt
+    Some(cp_id):
+      case Checkpoint.capture_checkpoint(db0, cp_id, session_id, rel, old_txt, new_txt, now)
+        Ok(pair_cp): pair_cp.0
+        Error(_): db0
+      end
+    None: db0
+  end
+
+  db = case Graph.index_file(db, files, cmd, rel, now)
     Ok(pair): pair.0
-    Error(_): db0
+    Error(_): db
   end
 
   uniforms = Registry.detect_uniforms(files, cmd)
@@ -150,5 +165,64 @@ fn apply_surgical_edit(
 
   delta = Shaper.line_diff_summary(old_txt, new_txt)
   footer = format_impact_footer("#{delta} (#{verify_note})", impact, mems)
-  SurgicalEdited(db: db, summary_with_footer: "edited #{rel}\n#{footer}", verify_passed?: verify_ok)
+  cp_note = case checkpoint_id_opt
+    Some(cp_id): " [checkpoint: #{cp_id}]"
+    None: ""
+  end
+  diff_block = Shaper.compact_unified_diff(rel, target, replacement, 24)
+  SurgicalEdited(
+    db: db,
+    summary_with_footer: "edited #{rel}#{cp_note}\n#{footer}\n#{diff_block}",
+    verify_passed?: verify_ok
+  )
+end
+
+fn apply_surgical_edit(
+  db0: Db,
+  files: Files,
+  cmd: Command,
+  raw_path: Text,
+  target: Text,
+  replacement: Text,
+  run_verify?: Bool,
+  now: Time
+) : SurgicalEditOutcome
+  apply_surgical_edit_internal(
+    db0,
+    "",
+    None,
+    files,
+    cmd,
+    raw_path,
+    target,
+    replacement,
+    run_verify?,
+    now
+  )
+end
+
+fn apply_surgical_edit_with_checkpoint(
+  db0: Db,
+  session_id: Text,
+  checkpoint_id: Text,
+  files: Files,
+  cmd: Command,
+  raw_path: Text,
+  target: Text,
+  replacement: Text,
+  run_verify?: Bool,
+  now: Time
+) : SurgicalEditOutcome
+  apply_surgical_edit_internal(
+    db0,
+    session_id,
+    Some(checkpoint_id),
+    files,
+    cmd,
+    raw_path,
+    target,
+    replacement,
+    run_verify?,
+    now
+  )
 end

@@ -13,6 +13,7 @@ use Providers.Anthropic
 use Recon.Crawler
 use Recon.Graph
 use Runner.Inbox
+use Runner.Loop
 use Runner.Tools
 use Security.Capseal
 use Store.Schema
@@ -368,7 +369,8 @@ test "POST /api/sessions/:id/run executes turn synchronously via Worker.run_sess
   )
   assert Sessions.create_session(db0, "s_sync", "Sync Run", cfg, None, None, now) is Ok(_)
 
-  sys_p = "You are Mosh, a surgical, deterministic-first software engineer."
+  cmd = Command.fake(Command.replies([]))
+  sys_p = Loop.build_session_system_prompt(db0, files, cmd)
   u1 = TurnMessage(
     role: User,
     text: "ping sync",
@@ -391,7 +393,6 @@ test "POST /api/sessions/:id/run executes turn synchronously via Worker.run_sess
       )
     ])
   )
-  cmd = Command.fake(Command.replies([]))
   env = Env.of({"ANTHROPIC_API_KEY": "sk-w"})
   run_req = Api.post("/api/sessions/s_sync/run").with_json(
     Json.Object({"body": Json.String("ping sync"), "kind": Json.String("queue")})

@@ -13,6 +13,11 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -60,9 +65,135 @@ fn execute_sync_turn(
         let _ = http.trigger_index(500);
     }
     http.ensure_session_with_model(session_id, session_id, provider, model)?;
-    let reply = http.run_turn(session_id, "queue", "cli", prompt)?;
-    if !reply.reply.trim().is_empty() {
+    let initial_last_id = http
+        .list_events(session_id)
+        .ok()
+        .and_then(|evs| evs.last().map(|e| e.seq.to_string()));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(AtomicBool::new(false));
+    let streamed_any = Arc::new(AtomicBool::new(false));
+    let ends_with_nl = Arc::new(AtomicBool::new(true));
+    let turn_done = Arc::new(AtomicBool::new(false));
+
+    let (tx, rx) = mpsc::sync_channel::<client::StreamMessage>(256);
+    let sse_client = http.clone();
+    let sid_owned = session_id.to_string();
+    let stop_sse = Arc::clone(&stop);
+    let sse_handle = thread::Builder::new()
+        .name("mosh-cli-sse".to_string())
+        .spawn(move || {
+            sse_client.stream_sse_loop(&sid_owned, initial_last_id, &stop_sse, &tx);
+        })
+        .map_err(MoshError::Io)?;
+
+    let conn_flag = Arc::clone(&connected);
+    let any_flag = Arc::clone(&streamed_any);
+    let nl_flag = Arc::clone(&ends_with_nl);
+    let done_flag = Arc::clone(&turn_done);
+    let stop_print = Arc::clone(&stop);
+    let print_handle = thread::Builder::new()
+        .name("mosh-cli-print".to_string())
+        .spawn(move || {
+            while !stop_print.load(Ordering::Relaxed) || !done_flag.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(client::StreamMessage::Connected(c)) => {
+                        conn_flag.store(c, Ordering::Relaxed);
+                    }
+                    Ok(client::StreamMessage::Status(_)) => {}
+                    Ok(client::StreamMessage::Frame(f)) => match f.event.as_deref() {
+                        Some("mosh.token.delta") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&f.data)
+                                && let Some(delta) = v.get("delta").and_then(|d| d.as_str())
+                                && !delta.is_empty()
+                            {
+                                let _ = io::stdout().write_all(delta.as_bytes());
+                                let _ = io::stdout().flush();
+                                any_flag.store(true, Ordering::Relaxed);
+                                nl_flag.store(delta.ends_with('\n'), Ordering::Relaxed);
+                            }
+                        }
+                        Some("mosh.tool.start") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&f.data) {
+                                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                                let args =
+                                    v.get("args_preview").and_then(|x| x.as_str()).unwrap_or("");
+                                if any_flag.load(Ordering::Relaxed)
+                                    && !nl_flag.load(Ordering::Relaxed)
+                                {
+                                    eprintln!();
+                                    nl_flag.store(true, Ordering::Relaxed);
+                                }
+                                eprintln!("  [tool: {name}] {args}");
+                            }
+                        }
+                        Some("mosh.tool.done") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&f.data) {
+                                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                                let mark = if ok { "✓" } else { "✗" };
+                                eprintln!("  {mark} [{name}]");
+                            }
+                        }
+                        Some("mosh.governance.loaded") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&f.data)
+                                && let Some(files) = v.get("files").and_then(|x| x.as_array())
+                            {
+                                let names: Vec<&str> =
+                                    files.iter().filter_map(|x| x.as_str()).collect();
+                                if !names.is_empty() {
+                                    eprintln!("  [governance] auto-loaded {}", names.join(", "));
+                                }
+                            }
+                        }
+                        Some("mosh.step.done") => {
+                            if any_flag.load(Ordering::Relaxed) && !nl_flag.load(Ordering::Relaxed)
+                            {
+                                println!();
+                                nl_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Some("mosh.turn.done") => {
+                            done_flag.store(true, Ordering::Relaxed);
+                            if stop_print.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if stop_print.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .map_err(MoshError::Io)?;
+
+    let conn_deadline = Instant::now() + Duration::from_millis(250);
+    while !connected.load(Ordering::Relaxed) && Instant::now() < conn_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let reply_res = http.run_turn(session_id, "queue", "cli", prompt);
+    if reply_res.is_ok() {
+        let flush_deadline = Instant::now() + Duration::from_millis(150);
+        while !turn_done.load(Ordering::Relaxed) && Instant::now() < flush_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    turn_done.store(true, Ordering::Relaxed);
+    let _ = sse_handle.join();
+    let _ = print_handle.join();
+
+    let reply = reply_res?;
+    if !streamed_any.load(Ordering::Relaxed) && !reply.reply.trim().is_empty() {
         println!("{}", reply.reply);
+    } else if streamed_any.load(Ordering::Relaxed) && !ends_with_nl.load(Ordering::Relaxed) {
+        println!();
     }
     if let Some(err) = reply.error {
         return Err(MoshError::CheckFailed(format!("{} ({err})", reply.outcome)));
@@ -224,6 +355,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     cmd.env(k, v);
                 }
             }
+            cmd.env("MOSH_INTERNAL_TOKEN", daemon::generate_internal_token());
             let status = cmd.status()?;
             if !status.success() {
                 return Err(MoshError::CheckFailed(format!(

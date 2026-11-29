@@ -2,7 +2,13 @@
 ## Routes between `root_model` and `sub_model` across Anthropic, Gemini, and OpenAI-compatible
 ## endpoints using incremental `Http.open_stream` + `Http.next_sse_event` and exact 128-bit billing.
 module Providers.Client
-expose ModelReply(..), ProviderError(..), to_text, choose_model, complete_turn
+expose ModelReply(..),
+ProviderError(..),
+to_text,
+choose_model,
+complete_turn,
+complete_turn_streaming
+use Daemon.SseBus
 use Http
 use Json
 use Providers.Anthropic
@@ -61,20 +67,51 @@ fn finalize_acc(acc: Anthropic.StreamAcc) : Anthropic.StreamAcc
   next
 end
 
+fn emit_token_chunk(
+  bus: SseBus.Publisher,
+  vault: Capseal.Vault,
+  session_id: Text,
+  step: Int,
+  chunk: Text
+) : Unit
+  if session_id.empty? or chunk.empty?
+    return Unit
+  end
+  clean = Capseal.redact_secrets(vault, chunk)
+  SseBus.emit(
+    bus,
+    "session:#{session_id}",
+    "mosh.token.delta",
+    Json.Object({
+      "session_id": Json.String(session_id),
+      "step": Json.int(step),
+      "delta": Json.String(clean)
+    })
+  )
+end
+
 fn fold_sse_stream(
   stream: Http.Stream,
   provider: ProviderKind,
   acc: Anthropic.StreamAcc,
-  vault: Capseal.Vault
+  vault: Capseal.Vault,
+  bus: SseBus.Publisher,
+  session_id: Text,
+  step: Int
 ) : Result(Anthropic.StreamAcc, ProviderError)
   var cur_stream = stream
   var cur_acc = acc
+  var pending = ""
   while true
     case Http.next_sse_event(cur_stream)
-      Error(he): return Error(HttpFailed(reason: Capseal.redact_secrets(vault, he.to_text)))
+      Error(he):
+        emit_token_chunk(bus, vault, session_id, step, pending)
+        return Error(HttpFailed(reason: Capseal.redact_secrets(vault, he.to_text)))
       Ok(pair):
         case pair.0
-          None: return Ok(finalize_acc(cur_acc))
+          None:
+            emit_token_chunk(bus, vault, session_id, step, pending)
+            return Ok(finalize_acc(cur_acc))
           Some(ev):
             cur_stream = pair.1
             cur_acc = case provider
@@ -82,24 +119,40 @@ fn fold_sse_stream(
               GeminiApi: Gemini.apply_sse_event(cur_acc, ev.data)
               OpenAiCompatApi: OpenaiCompat.apply_sse_event(cur_acc, ev.data)
             end
+            if not cur_acc.last_delta.empty?
+              pending = "#{pending}#{cur_acc.last_delta}"
+            end
+            should_flush = pending.byte_count >= 32 or
+              pending.contains?("\n") or (cur_acc.cur_tool_id is Some(_))
+            if should_flush and not pending.empty?
+              emit_token_chunk(bus, vault, session_id, step, pending)
+              pending = ""
+            end
             case cur_acc.error_msg
-              Some(emsg): return Error(StreamApiError(reason: Capseal.redact_secrets(vault, emsg)))
+              Some(emsg):
+                emit_token_chunk(bus, vault, session_id, step, pending)
+                return Error(StreamApiError(reason: Capseal.redact_secrets(vault, emsg)))
               None: Unit
             end
         end
     end
   end
+  emit_token_chunk(bus, vault, session_id, step, pending)
   Ok(finalize_acc(cur_acc))
 end
 
-## Sends a streaming SSE turn request gated by `CapSeal.authorize_header` and computes exact USD cost.
-fn complete_turn(
+## Sends a streaming SSE turn request gated by `CapSeal.authorize_header`, emits batched live
+## `mosh.token.delta` events over `bus`, and computes exact USD cost.
+fn complete_turn_streaming(
   net: Network,
   vault: Capseal.Vault,
   spec: ModelSpec,
   system_prompt: Text,
   messages: List(TurnMessage),
-  tools_schema: List(Json)
+  tools_schema: List(Json),
+  bus: SseBus.Publisher,
+  session_id: Text,
+  step: Int
 ) : Result(ModelReply, ProviderError)
   url = case spec.provider
     AnthropicApi: Anthropic.endpoint_url(spec)
@@ -146,7 +199,15 @@ fn complete_turn(
           Error(_): Error(HttpFailed(reason: "HTTP #{status}"))
         end
       end
-      final_acc = try fold_sse_stream(st0, spec.provider, Anthropic.empty_acc(), vault)
+      final_acc = try fold_sse_stream(
+        st0,
+        spec.provider,
+        Anthropic.empty_acc(),
+        vault,
+        bus,
+        session_id,
+        step
+      )
       rate = Pricing.catalog_price(spec.provider, spec.model_id)
       cost = Pricing.compute_cost(final_acc.usage, rate)
       Ok(
@@ -159,4 +220,26 @@ fn complete_turn(
         )
       )
   end
+end
+
+## Sends a streaming SSE turn request gated by `CapSeal.authorize_header` and computes exact USD cost.
+fn complete_turn(
+  net: Network,
+  vault: Capseal.Vault,
+  spec: ModelSpec,
+  system_prompt: Text,
+  messages: List(TurnMessage),
+  tools_schema: List(Json)
+) : Result(ModelReply, ProviderError)
+  complete_turn_streaming(
+    net,
+    vault,
+    spec,
+    system_prompt,
+    messages,
+    tools_schema,
+    SseBus.disabled(net),
+    "",
+    0
+  )
 end

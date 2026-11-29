@@ -7,6 +7,7 @@ use Types{ModelSpec, Role, TokenUsage, ToolCall, TurnMessage, empty_usage}
 
 struct StreamAcc
   text_buf: Text
+  last_delta: Text
   tool_calls: List(ToolCall)
   cur_tool_id: Option(Text)
   cur_tool_name: Option(Text)
@@ -19,6 +20,7 @@ end
 fn empty_acc() : StreamAcc
   StreamAcc(
     text_buf: "",
+    last_delta: "",
     tool_calls: [],
     cur_tool_id: None,
     cur_tool_name: None,
@@ -51,17 +53,7 @@ end
 fn encode_blocks(m: TurnMessage) : List(Json)
   case m.role
     System: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
-    User:
-      case m.cache_control
-        Some(cc): [
-          Json.Object({
-            "type": Json.String("text"),
-            "text": Json.String(m.text),
-            "cache_control": Json.Object({"type": Json.String(cc)})
-          })
-        ]
-        None: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
-      end
+    User: [Json.Object({"type": Json.String("text"), "text": Json.String(m.text)})]
     Assistant:
       var blocks = []
       if not m.text.empty?
@@ -110,8 +102,17 @@ fn append_blocks(a: List(Json), b: List(Json)) : List(Json)
   out
 end
 
-## Encodes Anthropic `/v1/messages` request JSON with automatic ephemeral prompt-cache anchor on
-## system prompt and alternating user/assistant role merging for consecutive tool/user turns.
+fn attach_ephemeral_cache(block: Json) : Json
+  case block
+    Json.Object(entries): Json.Object(
+      entries.set("cache_control", Json.Object({"type": Json.String("ephemeral")}))
+    )
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): block
+  end
+end
+
+## Encodes Anthropic `/v1/messages` request JSON with system + rolling 2-user ephemeral
+## prompt-cache anchors (<= 3 breakpoints total) and alternating user/assistant role merging.
 fn build_request_json(
   spec: ModelSpec,
   system_prompt: Text,
@@ -126,7 +127,7 @@ fn build_request_json(
       "cache_control": Json.Object({"type": Json.String("ephemeral")})
     })
   ]
-  var msg_list = []
+  var wire_msgs = []
   var cur_role = ""
   var cur_blocks = []
   for m in messages
@@ -137,9 +138,7 @@ fn build_request_json(
         cur_blocks = append_blocks(cur_blocks, bs)
       else
         if not cur_role.empty?
-          msg_list = msg_list.append(
-            Json.Object({"role": Json.String(cur_role), "content": Json.Array(cur_blocks)})
-          )
+          wire_msgs = wire_msgs.append((cur_role, cur_blocks))
         end
         cur_role = wr
         cur_blocks = bs
@@ -147,10 +146,36 @@ fn build_request_json(
     end
   end
   if not cur_role.empty?
+    wire_msgs = wire_msgs.append((cur_role, cur_blocks))
+  end
+
+  var user_indices = []
+  for (idx, wm) in wire_msgs.enumerate
+    if wm.0 == "user"
+      user_indices = user_indices.append(idx)
+    end
+  end
+  target_indices = if user_indices.size <= 2
+    user_indices
+  else
+    user_indices.drop(user_indices.size - 2)
+  end
+
+  var msg_list = []
+  for (idx, wm) in wire_msgs.enumerate
+    blocks = if target_indices.contains?(idx) and not wm.1.empty?
+      n = wm.1.size
+      prefix = wm.1.take(n - 1)
+      last_b = wm.1.last or Json.Null
+      prefix.append(attach_ephemeral_cache(last_b))
+    else
+      wm.1
+    end
     msg_list = msg_list.append(
-      Json.Object({"role": Json.String(cur_role), "content": Json.Array(cur_blocks)})
+      Json.Object({"role": Json.String(wm.0), "content": Json.Array(blocks)})
     )
   end
+
   body = Json.Object({
     "model": Json.String(spec.model_id),
     "max_tokens": Json.int(spec.max_output_tokens),
@@ -164,15 +189,17 @@ end
 
 ## Folds one decoded SSE `data` JSON object from Anthropic Messages streaming into `StreamAcc`.
 fn apply_sse_event(acc: StreamAcc, event_name: Option(Text), data_json: Text) : StreamAcc
+  var clean_acc = acc
+  clean_acc.last_delta = ""
   trimmed = data_json.trim
   if trimmed.empty? or trimmed == "[DONE]"
-    return acc
+    return clean_acc
   end
   case Json.parse(trimmed)
-    Error(_): return acc
+    Error(_): return clean_acc
     Ok(doc):
       ev_type = (event_name or (doc.text_at("type") or ""))
-      var next = acc
+      var next = clean_acc
       if ev_type == "message_start"
         case doc.path("message.usage")
           Some(u):
@@ -204,6 +231,7 @@ fn apply_sse_event(acc: StreamAcc, event_name: Option(Text), data_json: Text) : 
             if dt == "text_delta"
               txt = delta.text_at("text") or ""
               next.text_buf = "#{next.text_buf}#{txt}"
+              next.last_delta = "#{next.last_delta}#{txt}"
             else if dt == "input_json_delta"
               pj = delta.text_at("partial_json") or ""
               next.cur_tool_args = "#{next.cur_tool_args}#{pj}"

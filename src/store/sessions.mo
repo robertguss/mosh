@@ -5,6 +5,7 @@ to_text,
 create_session,
 get_session,
 list_sessions,
+update_session_config,
 update_session_usage,
 record_turn_event,
 list_turn_events,
@@ -107,6 +108,51 @@ fn list_sessions(db: Db) : Result(List(SessionMeta), SessionStoreError)
     fn(e) SessTableErr(e) end
   )
   Ok(rows.map(fn(p) p.1 end))
+end
+
+## Atomically updates `SessionConfig` (provider, model_id, base_url, etc.) for an existing session.
+fn update_session_config(db: Db, id: Text, next_config: SessionConfig, now: Time) : Result(
+  (Db, SessionMeta),
+  SessionStoreError
+)
+  meta = WriteMeta(
+    principal: "mosh:kernel",
+    action: "session_config",
+    reason: "update config #{id} -> #{next_config.root_model.model_id}",
+    at: now
+  )
+  Ledger.transact(
+    db,
+    meta,
+    "config update '#{id}'",
+    Json.Object({"id": Json.String(id), "model_id": Json.String(next_config.root_model.model_id)}),
+    fn(e) SessLedgerErr(e) end,
+    fn(tx)
+      s_opt = try Table.tx_get(tx, Schema.sessions_table(), id)
+      case s_opt
+        None: Error(SessionNotFound(id: id))
+        Some(cur):
+          next_meta = SessionMeta(
+            id: cur.id,
+            title: cur.title,
+            config: next_config,
+            status: cur.status,
+            world_id: cur.world_id,
+            parent_session_id: cur.parent_session_id,
+            total_input_tokens: cur.total_input_tokens,
+            total_output_tokens: cur.total_output_tokens,
+            total_cache_read_tokens: cur.total_cache_read_tokens,
+            total_cache_write_tokens: cur.total_cache_write_tokens,
+            total_cost_usd: cur.total_cost_usd,
+            turn_count: cur.turn_count,
+            created_at: cur.created_at,
+            updated_at: now
+          )
+          t1 = try Table.put(tx, Schema.sessions_table(), id, next_meta)
+          Ok((t1, next_meta))
+      end
+    end
+  )
 end
 
 ## Atomically updates session token/USD totals, status, and turn count.

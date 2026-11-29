@@ -8,6 +8,9 @@ parse_req_json,
 health,
 list_sessions,
 create_session,
+update_session_config,
+list_session_checkpoints,
+undo_session_checkpoint,
 session_events,
 session_messages,
 session_stream,
@@ -17,7 +20,8 @@ run_index,
 list_worlds,
 land_world,
 drop_world,
-approve_extension
+approve_extension,
+publish_internal_sse
 use Api
 use Command
 use Extensions.Host
@@ -31,12 +35,22 @@ use Recon.Orient
 use Runner.Inbox
 use Store.Schema
 use Store.Sessions
-use Types{InboxKind, ModelSpec, ProviderKind, SessionConfig, provider_from_text}
+use Types{
+  InboxKind,
+  ModelSpec,
+  ProviderKind,
+  SessionConfig,
+  TurnEvent,
+  empty_usage,
+  provider_from_text
+}
 use Uniforms.Registry
+use Worlds.Checkpoint{CheckpointError}
 use Worlds.Projection
 
 enum DaemonError
   ApiBadRequest(reason: Text)
+  ApiUnauthorized(reason: Text)
   ApiNotFound(reason: Text)
   ApiConflict(reason: Text)
   ApiStorageFailed(reason: Text)
@@ -45,6 +59,7 @@ end
 fn to_text(err: DaemonError) : Text
   case err
     ApiBadRequest(reason: r): "bad request: #{r}"
+    ApiUnauthorized(reason: r): "unauthorized: #{r}"
     ApiNotFound(reason: r): "not found: #{r}"
     ApiConflict(reason: r): "conflict: #{r}"
     ApiStorageFailed(reason: r): "storage error: #{r}"
@@ -162,6 +177,189 @@ fn create_session(req: Api.Request, files: Files, clock: Clock) : Result(Api.Res
   )
   res = Api.json_response(201, meta.to_json)
   Ok(Api.with_sse_publish_json(res, "sessions", "mosh.session.created", meta.to_json))
+end
+
+## POST `/api/sessions/:id/config` — hot-swaps root model / provider for an existing session.
+fn update_session_config(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = try parse_req_json(req)
+  new_model = (doc.text_at("model_id") or "").trim
+  if new_model.empty?
+    return Error(ApiBadRequest(reason: "model_id cannot be empty"))
+  end
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  cur_opt = try Sessions.get_session(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+  )
+  cur = try cur_opt.or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  old_root = cur.config.root_model
+  next_prov = case doc.text_at("provider")
+    Some(pt) if not pt.trim.empty?: provider_from_text(pt) or old_root.provider
+    Some(_) | None: old_root.provider
+  end
+  same_prov? = case (old_root.provider, next_prov)
+    (AnthropicApi, AnthropicApi): true
+    (GeminiApi, GeminiApi): true
+    (OpenAiCompatApi, OpenAiCompatApi): true
+    (_, _): false
+  end
+  default_base = case next_prov
+    AnthropicApi: "https://api.anthropic.com"
+    GeminiApi: "https://generativelanguage.googleapis.com"
+    OpenAiCompatApi: "https://api.openai.com"
+  end
+  default_sec = case next_prov
+    AnthropicApi: "ANTHROPIC_API_KEY"
+    GeminiApi: "GEMINI_API_KEY"
+    OpenAiCompatApi: "OPENAI_API_KEY"
+  end
+  next_base = doc.text_at("base_url") or (if same_prov?: old_root.base_url else: default_base)
+  next_sec = doc.text_at("secret_env_name") or (
+    if same_prov?: old_root.secret_env_name else: default_sec
+  )
+  next_root = ModelSpec(
+    provider: next_prov,
+    base_url: next_base,
+    model_id: new_model,
+    secret_env_name: next_sec,
+    max_output_tokens: old_root.max_output_tokens,
+    context_window: old_root.context_window
+  )
+  next_cfg = SessionConfig(
+    workspace_root: cur.config.workspace_root,
+    root_model: next_root,
+    sub_model: cur.config.sub_model,
+    uniforms: cur.config.uniforms,
+    max_cost_usd: cur.config.max_cost_usd,
+    rlm_sub_budget_usd: cur.config.rlm_sub_budget_usd,
+    strict_sandbox?: cur.config.strict_sandbox?
+  )
+  (_db1, updated) = try Sessions.update_session_config(db, id, next_cfg, now).map_error(
+    fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+  )
+  res = Api.json_response(200, updated.to_json)
+  Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.session.updated", updated.to_json))
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/checkpoints`
+fn list_session_checkpoints(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
+  Api.Response,
+  DaemonError
+)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  cps = try Checkpoint.list_session_checkpoints(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Checkpoint.to_text(e)) end
+  )
+  var arr = []
+  for cp in cps
+    arr = arr.append(
+      Json.Object({
+        "id": Json.String(cp.id),
+        "session_id": Json.String(cp.session_id),
+        "file_path": Json.String(cp.file_path),
+        "before_sha256": Json.String(cp.before_sha256),
+        "after_sha256": Json.String(cp.after_sha256),
+        "created_at": Json.String(cp.created_at.to_text)
+      })
+    )
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({"session_id": Json.String(id), "checkpoints": Json.Array(arr)})
+    )
+  )
+end
+
+## POST `/api/sessions/:id/undo` — restores explicit or latest Tier-1 checkpoint for session.
+fn undo_session_checkpoint(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = case parse_req_json(req)
+    Ok(j): j
+    Error(_): Json.Object({})
+  end
+  raw_cp = (doc.text_at("checkpoint_id") or "").trim
+  force? = doc.bool_at("force") or false
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+
+  cp_id = if raw_cp.empty?
+    cps = try Checkpoint.list_session_checkpoints(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Checkpoint.to_text(e)) end
+    )
+    case cps.last
+      Some(cp): cp.id
+      None: return Error(ApiNotFound(reason: "no checkpoints recorded for session '#{id}'"))
+    end
+  else
+    raw_cp
+  end
+
+  msg = case Checkpoint.undo_checkpoint(db, cp_id, files, force?, now)
+    Error(ce): return case ce
+      CheckpointNotFound(id: _): Error(ApiNotFound(reason: Checkpoint.to_text(ce)))
+      ExternalModificationDetected(path: _, expected_sha: _, actual_sha: _): Error(
+        ApiConflict(reason: Checkpoint.to_text(ce))
+      )
+      CpLedgerErr(_) | CpTableErr(_) | CpFileErr(_): Error(
+        ApiStorageFailed(reason: Checkpoint.to_text(ce))
+      )
+    end
+    Ok(m): m
+  end
+
+  evs = case Sessions.list_turn_events(db, id)
+    Ok(xs): xs
+    Error(_): []
+  end
+  var max_seq = 0
+  for e in evs
+    if e.seq > max_seq
+      max_seq = e.seq
+    end
+  end
+  ev = TurnEvent(
+    session_id: id,
+    seq: max_seq + 1,
+    kind: "undo",
+    summary: cp_id,
+    payload_json: "{}",
+    tokens: empty_usage(),
+    cost_usd: 0.to_decimal,
+    tainted?: false,
+    created_at: now
+  )
+  _d1 = Sessions.record_turn_event(db, ev)
+
+  payload = Json.Object({
+    "session_id": Json.String(id),
+    "checkpoint_id": Json.String(cp_id),
+    "message": Json.String(msg)
+  })
+  res = Api.json_response(200, payload)
+  Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.checkpoint.undone", payload))
 end
 
 ## `ReadFiles`-only GET `/api/sessions/:id/events`
@@ -450,4 +648,33 @@ fn approve_extension(req: Api.Request, files: Files, clock: Clock) : Result(
     Error(ee): Error(ApiConflict(reason: Host.to_text(ee)))
     Ok(pair): Ok(Api.json_response(200, pair.1.to_json))
   end
+end
+
+## Authenticated loopback-only `POST /internal/sse` bridge publishing live turn/tool deltas.
+fn publish_internal_sse(req: Api.Request, env: Env) : Result(Api.Response, DaemonError)
+  peer = (Api.header(req, "X-Mo-Peer-Ip") or "").trim
+  if peer != "127.0.0.1" and peer != "::1"
+    return Error(ApiUnauthorized(reason: "internal sse publish restricted to loopback"))
+  end
+  expected = (env.get("MOSH_INTERNAL_TOKEN") or "").trim
+  if not expected.empty?
+    got = (Api.header(req, "X-Mosh-Internal-Token") or "").trim
+    if got != expected
+      return Error(ApiUnauthorized(reason: "invalid internal sse token"))
+    end
+  end
+
+  doc = try parse_req_json(req)
+  topic = (doc.text_at("topic") or "").trim
+  ev_name = (doc.text_at("event") or "").trim
+  payload = doc.get("payload") or Json.Object({})
+
+  valid_topic? = topic == "sessions" or topic.starts_with?("session:")
+  valid_event? = ev_name.starts_with?("mosh.")
+  if not valid_topic? or not valid_event?
+    return Error(ApiBadRequest(reason: "invalid sse topic or event name"))
+  end
+
+  res = Api.json_response(200, Json.Object({"ok": Json.Boolean(true)}))
+  Ok(Api.with_sse_publish_json(res, topic, ev_name, payload))
 end

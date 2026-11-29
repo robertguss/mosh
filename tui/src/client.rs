@@ -1,8 +1,9 @@
 //! Minimal pure-Rust HTTP/1.1 client for talking to local `mo serve` endpoints.
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -241,6 +242,11 @@ struct MessagesReply {
     messages: Vec<SessionMessageDto>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UndoReply {
+    message: String,
+}
+
 /// Pure-std HTTP/1.1 client targeting `host:port` over local loopback TCP.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -387,11 +393,90 @@ impl DaemonClient {
         Ok(rep.messages)
     }
 
-    /// Looks up one session summary from `GET /api/sessions`.
-    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>, MoshError> {
+    /// Lists all persisted sessions from `GET /api/sessions`.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, MoshError> {
         let body = self.request("GET", "/api/sessions", None)?;
         let rep: SessionsReply = serde_json::from_str(&body)?;
-        Ok(rep.sessions.into_iter().find(|s| s.id == session_id))
+        Ok(rep.sessions)
+    }
+
+    /// Looks up one session summary from `GET /api/sessions`.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>, MoshError> {
+        let sessions = self.list_sessions()?;
+        Ok(sessions.into_iter().find(|s| s.id == session_id))
+    }
+
+    /// Hot-swaps root model / optional provider on an existing session via `POST /api/sessions/:id/config`.
+    pub fn update_session_model(
+        &self,
+        session_id: &str,
+        provider: Option<&str>,
+        model_id: &str,
+    ) -> Result<SessionSummary, MoshError> {
+        let mut obj = serde_json::json!({ "model_id": model_id });
+        if let Some(p) = provider
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("provider".to_string(), Value::String(p.to_string()));
+        }
+        let raw = self.request(
+            "POST",
+            &format!("/api/sessions/{session_id}/config"),
+            Some(&obj.to_string()),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lands an open speculative world via `POST /api/worlds/:id/land`.
+    pub fn land_world(&self, world_id: &str, reason: &str) -> Result<(), MoshError> {
+        let payload = serde_json::json!({
+            "principal": "owner",
+            "reason": reason,
+        })
+        .to_string();
+        let _ = self.request(
+            "POST",
+            &format!("/api/worlds/{world_id}/land"),
+            Some(&payload),
+        )?;
+        Ok(())
+    }
+
+    /// Drops an open speculative world via `POST /api/worlds/:id/drop`.
+    pub fn drop_world(&self, world_id: &str) -> Result<(), MoshError> {
+        let payload = serde_json::json!({ "principal": "owner" }).to_string();
+        let _ = self.request(
+            "POST",
+            &format!("/api/worlds/{world_id}/drop"),
+            Some(&payload),
+        )?;
+        Ok(())
+    }
+
+    /// Restores a Tier-1 edit checkpoint via `POST /api/sessions/:id/undo`.
+    pub fn undo_session(
+        &self,
+        session_id: &str,
+        checkpoint_id: Option<&str>,
+        force: bool,
+    ) -> Result<String, MoshError> {
+        let mut obj = serde_json::json!({ "force": force });
+        if let Some(cp) = checkpoint_id
+            && !cp.trim().is_empty()
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "checkpoint_id".to_string(),
+                Value::String(cp.trim().to_string()),
+            );
+        }
+        let raw = self.request(
+            "POST",
+            &format!("/api/sessions/{session_id}/undo"),
+            Some(&obj.to_string()),
+        )?;
+        let rep: UndoReply = serde_json::from_str(&raw)?;
+        Ok(rep.message)
     }
 
     /// Ensures session exists via `POST /api/sessions` (ignores 409 conflict).
@@ -512,9 +597,40 @@ impl DaemonClient {
         stop: &AtomicBool,
         tx: &SyncSender<StreamMessage>,
     ) {
+        let active_session = Arc::new(Mutex::new(session_id.to_string()));
+        let session_gen = Arc::new(AtomicU64::new(1));
+        self.stream_sse_loop_dynamic(
+            &active_session,
+            &session_gen,
+            initial_last_event_id,
+            stop,
+            tx,
+        );
+    }
+
+    /// Streams live SSE frames continuously, immediately rebinding whenever `session_gen` bumps.
+    pub fn stream_sse_loop_dynamic(
+        &self,
+        active_session: &Arc<Mutex<String>>,
+        session_gen: &Arc<AtomicU64>,
+        initial_last_event_id: Option<String>,
+        stop: &AtomicBool,
+        tx: &SyncSender<StreamMessage>,
+    ) {
         let mut last_id = initial_last_event_id;
+        let mut cur_gen = session_gen.load(Ordering::Relaxed);
         while !stop.load(Ordering::Relaxed) {
-            let mut stream = match self.connect() {
+            let latest_gen = session_gen.load(Ordering::Relaxed);
+            if latest_gen != cur_gen {
+                cur_gen = latest_gen;
+                last_id = None;
+            }
+            let session_id = active_session
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|e| e.into_inner().clone());
+
+            let stream = match self.connect() {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx.try_send(StreamMessage::Connected(false));
@@ -523,7 +639,7 @@ impl DaemonClient {
                     continue;
                 }
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let id_hdr = match last_id.as_deref() {
                 Some(id) if !id.is_empty() => format!("Last-Event-ID: {id}\r\n"),
                 _ => String::new(),
@@ -532,6 +648,7 @@ impl DaemonClient {
                 "GET /api/sessions/{session_id}/stream HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n{id_hdr}Connection: keep-alive\r\n\r\n",
                 self.host_port
             );
+            let mut stream = stream;
             if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
                 let _ = tx.try_send(StreamMessage::Connected(false));
                 sleep_interruptible(stop, Duration::from_millis(250));
@@ -556,6 +673,10 @@ impl DaemonClient {
             let _ = tx.try_send(StreamMessage::Connected(true));
             let mut dec = SseDecoder::new();
             while !stop.load(Ordering::Relaxed) {
+                if session_gen.load(Ordering::Relaxed) != cur_gen {
+                    let _ = tx.try_send(StreamMessage::Connected(false));
+                    break;
+                }
                 match read_sse_piece(&mut reader, chunked) {
                     Ok(None) => {
                         let _ = tx.try_send(StreamMessage::Connected(false));
@@ -579,7 +700,7 @@ impl DaemonClient {
                     }
                 }
             }
-            if !stop.load(Ordering::Relaxed) {
+            if !stop.load(Ordering::Relaxed) && session_gen.load(Ordering::Relaxed) == cur_gen {
                 sleep_interruptible(stop, Duration::from_millis(200));
             }
         }
@@ -832,6 +953,73 @@ mod tests {
             assert_eq!(frames.len(), 2);
             assert_eq!(frames[0].id.as_deref(), Some("11"));
             assert_eq!(frames[1].id.as_deref(), Some("12"));
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dynamic_sse_loop_rebinds_to_new_session_and_resets_last_event_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut b1 = [0u8; 2048];
+            let n1 = s1.read(&mut b1).unwrap();
+            let req1 = String::from_utf8_lossy(&b1[..n1]);
+            assert!(req1.contains("GET /api/sessions/sess_a/stream"));
+            let f1 = "id: 5\nevent: mosh.token.delta\ndata: {\"delta\":\"hi\"}\n\n";
+            let c1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{f1}\r\n",
+                f1.len()
+            );
+            s1.write_all(c1.as_bytes()).unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut b2 = [0u8; 2048];
+            let n2 = s2.read(&mut b2).unwrap();
+            let req2 = String::from_utf8_lossy(&b2[..n2]);
+            assert!(req2.contains("GET /api/sessions/sess_b/stream"));
+            assert!(!req2.contains("Last-Event-ID: 5"));
+            let f2 = "id: 1\nevent: mosh.turn.done\ndata: {}\n\n";
+            let c2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{f2}\r\n0\r\n\r\n",
+                f2.len()
+            );
+            s2.write_all(c2.as_bytes()).unwrap();
+            drop(s1);
+            drop(s2);
+        });
+
+        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let active_session = Arc::new(Mutex::new("sess_a".to_string()));
+        let session_gen = Arc::new(AtomicU64::new(1));
+        let stop = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                client.stream_sse_loop_dynamic(&active_session, &session_gen, None, &stop, &tx);
+            });
+            let mut saw_first = false;
+            let mut saw_second = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while std::time::Instant::now() < deadline && (!saw_first || !saw_second) {
+                if let Ok(StreamMessage::Frame(f)) = rx.recv_timeout(Duration::from_millis(100)) {
+                    if f.event.as_deref() == Some("mosh.token.delta") && !saw_first {
+                        saw_first = true;
+                        if let Ok(mut g) = active_session.lock() {
+                            *g = "sess_b".to_string();
+                        }
+                        session_gen.fetch_add(1, Ordering::Relaxed);
+                    } else if f.event.as_deref() == Some("mosh.turn.done") {
+                        saw_second = true;
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(saw_first);
+            assert!(saw_second);
         });
         server.join().unwrap();
     }

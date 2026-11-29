@@ -1,24 +1,42 @@
-## Lean 7-Tool Execution Engine + Progressive Governance Discovery (`AGENTS.md` / `SKILL.md`):
+## Lean 9-Tool Execution Engine + Progressive Governance Discovery (`AGENTS.md` / `SKILL.md`):
 ## Enforces path confinement, Lethal Trifecta taint checks, CapSeal secret redaction,
-## and automatic `Context.Shaper` MoDB offloading on every oversized tool output.
+## Tier-1 Checkpoints, Verified Memory, Speculative Worlds, Mo-RLM, and automatic `Context.Shaper` offloading.
 module Runner.Tools
 expose ToolDispatchOutcome(..),
 tool_schemas_json,
 tool_schemas_canonical_text,
 discover_governance_files,
-execute_tool_call
+execute_tool_call,
+execute_tool_call_with_context
 use Command
 use Context.Shaper
 use Json
 use Modb.Ledger{Db}
+use Modb.Table
+use Modb.World
+use Recon.Graph
+use Recon.Memory
 use Recon.Orient
+use Rlm.Engine
 use Runner.SurgicalEdit{SurgicalEditOutcome}
 use Security.Capseal
 use Security.Confinement
+use Store.Schema
 use Store.Sessions
 use Store.Taint
-use Types{ToolCall, ToolResult, TurnEvent, empty_usage}
+use Types{
+  MemoryKind,
+  SessionConfig,
+  ToolCall,
+  ToolResult,
+  TurnEvent,
+  VerifiedMemoryRec,
+  empty_usage,
+  memory_kind_to_text
+}
 use Uniforms.Registry
+use Worlds.Checkpoint
+use Worlds.Projection
 
 enum ToolDispatchOutcome
   ToolCompleted(
@@ -26,7 +44,8 @@ enum ToolDispatchOutcome
     result: ToolResult,
     tainted?: Bool,
     discovered_files: List(Text),
-    next_seq: Int
+    next_seq: Int,
+    rlm_cost_usd: Decimal
   )
 end
 
@@ -46,15 +65,21 @@ fn make_tool_def(name: Text, desc: Text, props: Map(Text, Json), req: List(Text)
   })
 end
 
-## Stable ordered schema for Mosh's 7 core surgical tools (hashed by `CachePhysics`).
+## Stable ordered schema for Mosh's 9 surgical & reasoning tools (hashed by `CachePhysics`).
+## Property names strictly obey Anthropic's `^[a-zA-Z0-9_.-]{1,64}$` constraint.
 fn tool_schemas_json() : List(Json)
+  str_arr = Json.Object({
+    "type": Json.String("array"),
+    "items": Json.Object({"type": Json.String("string")})
+  })
   [
     make_tool_def(
       "orient",
-      "Inspect repository structure, file outline, or directory entries inside workspace.",
+      "Inspect workspace directory, file outline, PEEK map (mode=peek), reverse-caller impact (mode=impact), or BM25 symbol search (mode=search + query).",
       {
         "path": Json.Object({"type": Json.String("string")}),
-        "mode": Json.Object({"type": Json.String("string")})
+        "mode": Json.Object({"type": Json.String("string")}),
+        "query": Json.Object({"type": Json.String("string")})
       },
       ["path"]
     ),
@@ -70,11 +95,12 @@ fn tool_schemas_json() : List(Json)
     ),
     make_tool_def(
       "edit",
-      "Replace an exact target snippet inside a workspace file and report line delta.",
+      "Replace an exact target snippet inside a workspace file, capture a Tier-1 undo checkpoint, and report line delta + impact footer.",
       {
         "path": Json.Object({"type": Json.String("string")}),
         "target": Json.Object({"type": Json.String("string")}),
-        "replacement": Json.Object({"type": Json.String("string")})
+        "replacement": Json.Object({"type": Json.String("string")}),
+        "verify": Json.Object({"type": Json.String("boolean")})
       },
       ["path", "target", "replacement"]
     ),
@@ -82,10 +108,7 @@ fn tool_schemas_json() : List(Json)
       "refactor",
       "Deterministically replace an exact symbol/text across multiple workspace files.",
       {
-        "paths": Json.Object({
-          "type": Json.String("array"),
-          "items": Json.Object({"type": Json.String("string")})
-        }),
+        "paths": str_arr,
         "target": Json.Object({"type": Json.String("string")}),
         "replacement": Json.Object({"type": Json.String("string")})
       },
@@ -94,22 +117,18 @@ fn tool_schemas_json() : List(Json)
     make_tool_def(
       "verify",
       "Run allowed verification command (`mo`, `cargo`, `npm`, `pytest`, `git`) inside workspace.",
-      {
-        "program": Json.Object({"type": Json.String("string")}),
-        "args": Json.Object({
-          "type": Json.String("array"),
-          "items": Json.Object({"type": Json.String("string")})
-        })
-      },
+      {"program": Json.Object({"type": Json.String("string")}), "args": str_arr},
       ["program", "args"]
     ),
     make_tool_def(
       "ctx_query",
-      "Deterministically search or read offloaded MoDB blobs without inflating context.",
+      "Query offloaded blobs (mode=get|search), run read-only Mo analysis scripts (mode=script + script), or run budget-capped RLM sub-queries (mode=sub_lm + query + ref_id/context).",
       {
         "mode": Json.Object({"type": Json.String("string")}),
         "ref_id": Json.Object({"type": Json.String("string")}),
         "query": Json.Object({"type": Json.String("string")}),
+        "script": Json.Object({"type": Json.String("string")}),
+        "context": Json.Object({"type": Json.String("string")}),
         "start_line": Json.Object({"type": Json.String("integer")}),
         "end_line": Json.Object({"type": Json.String("integer")})
       },
@@ -123,6 +142,34 @@ fn tool_schemas_json() : List(Json)
         "network": Json.Object({"type": Json.String("boolean")})
       },
       ["command"]
+    ),
+    make_tool_def(
+      "memory",
+      "Search, save, or drift-verify curated repository memories (`decision`, `pattern`, `dead_end`) in MoDB FTS5.",
+      {
+        "action": Json.Object({"type": Json.String("string")}),
+        "id": Json.Object({"type": Json.String("string")}),
+        "kind": Json.Object({"type": Json.String("string")}),
+        "title": Json.Object({"type": Json.String("string")}),
+        "body": Json.Object({"type": Json.String("string")}),
+        "query": Json.Object({"type": Json.String("string")}),
+        "linked_paths": str_arr,
+        "check_cmd": Json.Object({"type": Json.String("string")})
+      },
+      ["action"]
+    ),
+    make_tool_def(
+      "world",
+      "Manage Speculative Worlds & file leases (`list`, `open`, `land`, `drop`) or restore Tier-1 edit checkpoints (`undo`).",
+      {
+        "action": Json.Object({"type": Json.String("string")}),
+        "world_id": Json.Object({"type": Json.String("string")}),
+        "claim_paths": str_arr,
+        "checkpoint_id": Json.Object({"type": Json.String("string")}),
+        "reason": Json.Object({"type": Json.String("string")}),
+        "force": Json.Object({"type": Json.String("boolean")})
+      },
+      ["action"]
     )
   ]
 end
@@ -199,7 +246,7 @@ fn append_ev(
   end
 end
 
-fn shape_and_record(
+fn shape_and_record_with_cost(
   db0: Db,
   session_id: Text,
   seq0: Int,
@@ -208,6 +255,7 @@ fn shape_and_record(
   err?: Bool,
   tainted?: Bool,
   discovered: List(Text),
+  rlm_cost_usd: Decimal,
   vault: Capseal.Vault,
   now: Time
 ) : ToolDispatchOutcome
@@ -255,7 +303,41 @@ fn shape_and_record(
     offload_ref: off_ref,
     tainted?: tainted?
   )
-  ToolCompleted(db: db, result: tr, tainted?: tainted?, discovered_files: discovered, next_seq: seq)
+  ToolCompleted(
+    db: db,
+    result: tr,
+    tainted?: tainted?,
+    discovered_files: discovered,
+    next_seq: seq,
+    rlm_cost_usd: rlm_cost_usd
+  )
+end
+
+fn shape_and_record(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  raw_text: Text,
+  err?: Bool,
+  tainted?: Bool,
+  discovered: List(Text),
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  shape_and_record_with_cost(
+    db0,
+    session_id,
+    seq0,
+    call,
+    raw_text,
+    err?,
+    tainted?,
+    discovered,
+    0.to_decimal,
+    vault,
+    now
+  )
 end
 
 fn count_occurrences(haystack: Text, needle: Text) : Int
@@ -307,14 +389,621 @@ fn slice_lines(text: Text, start_1: Int, end_1: Int) : Text
   out.join("\n")
 end
 
-## Dispatches one surgical tool call with confinement, taint checking, discovery scan, and shaping.
-fn execute_tool_call(
+fn format_memory_row(m: VerifiedMemoryRec) : Text
+  drift_tag = if m.drifted?
+    " [DRIFTED: #{m.drift_reason or "unknown"}]"
+  else
+    ""
+  end
+  paths_txt = if m.linked_paths.empty?
+    "none"
+  else
+    m.linked_paths.join(", ")
+  end
+  "- #{m.id} [#{memory_kind_to_text(m.kind)} conf=#{m.confidence_pct}%#{drift_tag}]: #{m.title} — #{m
+    .body} (paths: #{paths_txt})"
+end
+
+fn dispatch_memory(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  action = (args.text_at("action") or "search").trim.ascii_lowercase
+  if action == "save"
+    mid = (args.text_at("id") or "mem_#{session_id}_#{seq0}").trim
+    title = (args.text_at("title") or "").trim
+    body = (args.text_at("body") or "").trim
+    if title.empty? or body.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "memory(action=save) requires non-empty title and body",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    k_raw = (args.text_at("kind") or "decision").trim.ascii_lowercase
+    mkind = if k_raw == "pattern"
+      MemPattern
+    else if k_raw == "dead_end" or k_raw == "deadend"
+      MemDeadEnd
+    else
+      MemDecision
+    end
+    paths = json_text_list(args, "linked_paths")
+    chk_opt = case args.text_at("check_cmd")
+      Some(c):
+        ct = c.trim
+        if ct.empty?: None else: Some(ct)
+      None: None
+    end
+    rec = VerifiedMemoryRec(
+      id: mid,
+      kind: mkind,
+      title: title,
+      body: body,
+      linked_paths: paths,
+      check_cmd: chk_opt,
+      confidence_pct: 90,
+      drifted?: false,
+      drift_reason: None,
+      updated_at: now
+    )
+    case Memory.save_memory(db0, rec)
+      Error(me): return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Memory.to_text(me),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(pair):
+        db1 = append_ev(pair.0, session_id, seq0, "memory_save", pair.1.id, false, now)
+        return shape_and_record(
+          db1,
+          session_id,
+          seq0 + 1,
+          call,
+          "saved #{format_memory_row(pair.1)}",
+          false,
+          false,
+          [],
+          vault,
+          now
+        )
+    end
+  else if action == "verify"
+    mid = (args.text_at("id") or "").trim
+    if mid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "memory(action=verify) requires id",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    case Memory.verify_memory_drift(db0, mid, files, cmd, now)
+      Error(me): return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Memory.to_text(me),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(pair): return shape_and_record(
+        pair.0,
+        session_id,
+        seq0,
+        call,
+        "verified #{format_memory_row(pair.1)}",
+        false,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+  else
+    q = (args.text_at("query") or "").trim
+    paths = json_text_list(args, "linked_paths")
+    res = if q.empty? and paths.empty?
+      Memory.list_memories(db0)
+    else
+      Memory.surface_relevant_memories(db0, paths, q, 50)
+    end
+    case res
+      Error(me): return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Memory.to_text(me),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(ms):
+        var lines = []
+        for m in ms
+          lines = lines.append(format_memory_row(m))
+        end
+        out = if lines.empty?
+          "no matching verified memories"
+        else
+          lines.join("\n")
+        end
+        return shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  end
+end
+
+fn dispatch_world(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  action = (args.text_at("action") or "list").trim.ascii_lowercase
+  principal = "mosh:#{session_id}"
+  if action == "open"
+    wid = (args.text_at("world_id") or "w_#{session_id}_#{seq0}").trim
+    claims = json_text_list(args, "claim_paths")
+    grant_id = "grant_#{wid}"
+    expires_at = now + 3600.seconds
+    case Projection.issue_world_grant(
+      db0,
+      grant_id,
+      principal,
+      ["world:open", "path:lease"],
+      32,
+      now,
+      expires_at
+    )
+      Error(pe): return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Projection.to_text(pe),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(gpair):
+        case Projection.open_speculative_world(
+          gpair.0,
+          cmd,
+          wid,
+          grant_id,
+          principal,
+          claims,
+          now,
+          expires_at
+        )
+          Error(pe): return shape_and_record(
+            gpair.0,
+            session_id,
+            seq0,
+            call,
+            Projection.to_text(pe),
+            true,
+            false,
+            [],
+            vault,
+            now
+          )
+          Ok(wp):
+            ws = wp.2
+            db1 = append_ev(wp.0, session_id, seq0, "world_open", ws.world_id, false, now)
+            return shape_and_record(
+              db1,
+              session_id,
+              seq0 + 1,
+              call,
+              "opened speculative world #{ws.world_id} at #{ws.workspace_path} (claims=#{ws
+                .claimed_paths.join(", ")})",
+              false,
+              false,
+              [],
+              vault,
+              now
+            )
+        end
+    end
+  else if action == "land"
+    wid = (args.text_at("world_id") or "").trim
+    if wid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "world(action=land) requires world_id",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    reason = (args.text_at("reason") or "land #{wid}").trim
+    case Projection.land_speculative_world(db0, cmd, World.catalog(), wid, principal, reason, now)
+      Error(pe): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Projection.to_text(pe),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(pair):
+        db1 = append_ev(pair.0, session_id, seq0, "world_land", wid, false, now)
+        shape_and_record(
+          db1,
+          session_id,
+          seq0 + 1,
+          call,
+          "landed speculative world #{wid}",
+          false,
+          false,
+          [],
+          vault,
+          now
+        )
+    end
+  else if action == "drop"
+    wid = (args.text_at("world_id") or "").trim
+    if wid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "world(action=drop) requires world_id",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    case Projection.drop_speculative_world(db0, cmd, wid, principal, now)
+      Error(pe): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Projection.to_text(pe),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(db1):
+        db2 = append_ev(db1, session_id, seq0, "world_drop", wid, false, now)
+        shape_and_record(
+          db2,
+          session_id,
+          seq0 + 1,
+          call,
+          "dropped speculative world #{wid}",
+          false,
+          false,
+          [],
+          vault,
+          now
+        )
+    end
+  else if action == "undo"
+    raw_cp = (args.text_at("checkpoint_id") or "").trim
+    force? = args.bool_at("force") or (args.bool_at("force?") or false)
+    cp_id = if raw_cp.empty?
+      case Checkpoint.list_session_checkpoints(db0, session_id)
+        Error(ce): return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          Checkpoint.to_text(ce),
+          true,
+          false,
+          [],
+          vault,
+          now
+        )
+        Ok(cps):
+          case cps.last
+            Some(cp): cp.id
+            None: return shape_and_record(
+              db0,
+              session_id,
+              seq0,
+              call,
+              "no checkpoints found for session '#{session_id}'",
+              true,
+              false,
+              [],
+              vault,
+              now
+            )
+          end
+      end
+    else
+      raw_cp
+    end
+    case Checkpoint.undo_checkpoint(db0, cp_id, files, force?, now)
+      Error(ce): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Checkpoint.to_text(ce),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(msg):
+        db1 = append_ev(db0, session_id, seq0, "undo", cp_id, false, now)
+        shape_and_record(db1, session_id, seq0 + 1, call, msg, false, false, [], vault, now)
+    end
+  else
+    case Table.scan(Ledger.store(db0), Schema.world_workspaces_table(), None, None, 0)
+      Error(te): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        te.to_text,
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(rows):
+        var lines = []
+        for p in rows
+          w = p.1
+          lines = lines.append(
+            "- #{w.world_id} [#{w.status}] dir=#{w.workspace_path} claims=#{w.claimed_paths.join(
+              ", "
+            )}"
+          )
+        end
+        out = if lines.empty?
+          "no speculative worlds recorded"
+        else
+          lines.join("\n")
+        end
+        shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  end
+end
+
+fn dispatch_orient_search(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  q = (args.text_at("query") or "").trim
+  if q.empty?
+    return shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      "orient(mode=search) requires non-empty query",
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+  end
+  case Graph.search_symbols(db0, q, 15)
+    Error(re): shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      Graph.to_text(re),
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+    Ok(hits):
+      var lines = []
+      for h in hits
+        line = case Table.get(Ledger.store(db0), Schema.code_symbols_table(), h.doc_id)
+          Ok(sym_opt):
+            case sym_opt
+              Some(sym): "#{sym.file_path}:#{sym.start_line} [#{sym.kind}] #{sym.signature} (score=#{h
+                .score})"
+              None: "#{h.doc_id} (score=#{h.score}, terms=#{h.matched_terms.join(", ")})"
+            end
+          Error(_): "#{h.doc_id} (score=#{h.score})"
+        end
+        lines = lines.append(line)
+      end
+      out = if lines.empty?
+        "no indexed symbols matched '#{q}'"
+      else
+        lines.join("\n")
+      end
+      shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+  end
+end
+
+fn dispatch_orient(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  raw_path = args.text_at("path") or "."
+  mode = (args.text_at("mode") or "list").trim.ascii_lowercase
+  if mode == "peek"
+    uniforms = Registry.detect_uniforms(files, cmd)
+    peek_txt = Orient.build_peek_map(db0, uniforms, 20)
+    return shape_and_record(db0, session_id, seq0, call, peek_txt, false, false, [], vault, now)
+  end
+  if mode == "search"
+    return dispatch_orient_search(db0, session_id, seq0, call, args, vault, now)
+  end
+
+  case Confinement.resolve_under_workspace(raw_path)
+    Error(ce): shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      Confinement.to_text(ce),
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+    Ok(rel):
+      discovered = discover_governance_files(files, rel, seen_governance)
+      if mode == "impact"
+        return case Graph.impact_for_file(db0, rel)
+          Error(re): shape_and_record(
+            db0,
+            session_id,
+            seq0,
+            call,
+            Graph.to_text(re),
+            true,
+            false,
+            discovered,
+            vault,
+            now
+          )
+          Ok(rep):
+            txt = SurgicalEdit.format_impact_footer("impact #{rel}", rep, [])
+            shape_and_record(db0, session_id, seq0, call, txt, false, false, discovered, vault, now)
+        end
+      end
+      target = if rel == "."
+        "."
+      else
+        rel
+      end
+      case files.list(target)
+        Ok(entries):
+          listed = entries.join("\n")
+          shape_and_record(
+            db0,
+            session_id,
+            seq0,
+            call,
+            "entries(#{rel}):\n#{listed}",
+            false,
+            false,
+            discovered,
+            vault,
+            now
+          )
+        Error(_):
+          case files.read_text(rel)
+            Ok(content):
+              outline = Shaper.extract_outline(content, 40)
+              shape_and_record(
+                db0,
+                session_id,
+                seq0,
+                call,
+                "outline(#{rel}, #{content.lines.size} lines):\n#{outline}",
+                false,
+                false,
+                discovered,
+                vault,
+                now
+              )
+            Error(fe): shape_and_record(
+              db0,
+              session_id,
+              seq0,
+              call,
+              "orient error: #{fe.to_text}",
+              true,
+              false,
+              discovered,
+              vault,
+              now
+            )
+          end
+      end
+  end
+end
+
+fn dispatch_tool_internal(
   db0: Db,
   session_id: Text,
   seq0: Int,
   call: ToolCall,
   files: Files,
   cmd: Command,
+  net_opt: Option(Network),
+  cfg_opt: Option(SessionConfig),
+  spent_rlm_usd: Decimal,
   vault: Capseal.Vault,
   seen_governance: List(Text),
   now: Time
@@ -325,79 +1014,18 @@ fn execute_tool_call(
   end
 
   if call.name == "orient"
-    raw_path = args.text_at("path") or "."
-    mode = args.text_at("mode") or "list"
-    if mode == "peek"
-      uniforms = Registry.detect_uniforms(files, cmd)
-      peek_txt = Orient.build_peek_map(db0, uniforms, 20)
-      return shape_and_record(db0, session_id, seq0, call, peek_txt, false, false, [], vault, now)
-    end
-    case Confinement.resolve_under_workspace(raw_path)
-      Error(ce): return shape_and_record(
-        db0,
-        session_id,
-        seq0,
-        call,
-        Confinement.to_text(ce),
-        true,
-        false,
-        [],
-        vault,
-        now
-      )
-      Ok(rel):
-        discovered = discover_governance_files(files, rel, seen_governance)
-        target = if rel == "."
-          "."
-        else
-          rel
-        end
-        case files.list(target)
-          Ok(entries):
-            listed = entries.join("\n")
-            return shape_and_record(
-              db0,
-              session_id,
-              seq0,
-              call,
-              "entries(#{rel}):\n#{listed}",
-              false,
-              false,
-              discovered,
-              vault,
-              now
-            )
-          Error(_):
-            case files.read_text(rel)
-              Ok(content):
-                outline = Shaper.extract_outline(content, 40)
-                return shape_and_record(
-                  db0,
-                  session_id,
-                  seq0,
-                  call,
-                  "outline(#{rel}, #{content.lines.size} lines):\n#{outline}",
-                  false,
-                  false,
-                  discovered,
-                  vault,
-                  now
-                )
-              Error(fe): return shape_and_record(
-                db0,
-                session_id,
-                seq0,
-                call,
-                "orient error: #{fe.to_text}",
-                true,
-                false,
-                discovered,
-                vault,
-                now
-              )
-            end
-        end
-    end
+    return dispatch_orient(
+      db0,
+      session_id,
+      seq0,
+      call,
+      args,
+      files,
+      cmd,
+      vault,
+      seen_governance,
+      now
+    )
   else if call.name == "symbol"
     raw_path = args.text_at("path") or ""
     case Confinement.resolve_under_workspace(raw_path)
@@ -450,7 +1078,7 @@ fn execute_tool_call(
     raw_path = args.text_at("path") or ""
     target = args.text_at("target") or ""
     repl = args.text_at("replacement") or ""
-    verify? = args.bool_at("verify?") or false
+    verify? = args.bool_at("verify") or (args.bool_at("verify?") or false)
     case Confinement.resolve_under_workspace(raw_path)
       Error(ce): return shape_and_record(
         db0,
@@ -466,7 +1094,19 @@ fn execute_tool_call(
       )
       Ok(rel):
         discovered = discover_governance_files(files, rel, seen_governance)
-        case SurgicalEdit.apply_surgical_edit(db0, files, cmd, rel, target, repl, verify?, now)
+        cp_id = "cp_#{session_id}_#{seq0.to_text.pad_left(10)}"
+        case SurgicalEdit.apply_surgical_edit_with_checkpoint(
+          db0,
+          session_id,
+          cp_id,
+          files,
+          cmd,
+          rel,
+          target,
+          repl,
+          verify?,
+          now
+        )
           SurgicalRejected(db: db_err, reason: msg): return shape_and_record(
             db_err,
             session_id,
@@ -580,7 +1220,8 @@ fn execute_tool_call(
     msg = if summaries.empty?
       "refactor matched 0 occurrences across #{paths.size} files"
     else
-      "refactored #{summaries.size} files:\n#{summaries.join("\n")}"
+      diff_block = Shaper.compact_unified_diff(paths.first or "refactor", target, repl, 16)
+      "refactored #{summaries.size} files:\n#{summaries.join("\n")}\n#{diff_block}"
     end
     return shape_and_record(
       db,
@@ -648,7 +1289,7 @@ fn execute_tool_call(
         )
     end
   else if call.name == "ctx_query"
-    mode = args.text_at("mode") or "get"
+    mode = (args.text_at("mode") or "get").trim.ascii_lowercase
     if mode == "search"
       q = args.text_at("query") or ""
       case Sessions.search_blobs(db0, session_id, q, 10)
@@ -677,6 +1318,139 @@ fn execute_tool_call(
             lines.join("\n")
           end
           return shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+      end
+    else if mode == "script"
+      script_src = args.text_at("script") or ""
+      if script_src.trim.empty?
+        return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          "ctx_query(mode=script) requires non-empty script source",
+          true,
+          false,
+          [],
+          vault,
+          now
+        )
+      end
+      _mk = files.make_folder(".mosh/tmp")
+      tmp_path = ".mosh/tmp/rlm_#{session_id}_#{seq0}.mo"
+      case Engine.run_ctx_query_script(files, cmd, tmp_path, script_src, 1000000, 15)
+        Ok(out): return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          out,
+          false,
+          false,
+          [],
+          vault,
+          now
+        )
+        Error(re): return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          Engine.to_text(re),
+          true,
+          false,
+          [],
+          vault,
+          now
+        )
+      end
+    else if mode == "sub_lm"
+      q = (args.text_at("query") or "").trim
+      if q.empty?
+        return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          "ctx_query(mode=sub_lm) requires non-empty query",
+          true,
+          false,
+          [],
+          vault,
+          now
+        )
+      end
+      case (net_opt, cfg_opt)
+        (Some(net), Some(cfg)):
+          var ctx_slice = args.text_at("context") or ""
+          var sub_taint = false
+          ref_id = (args.text_at("ref_id") or "").trim
+          if not ref_id.empty?
+            case Sessions.get_blob(db0, ref_id)
+              Ok(Some(blob)):
+                ctx_slice = if ctx_slice.empty?
+                  blob.content
+                else
+                  "#{ctx_slice}\n#{blob.content}"
+                end
+                sub_taint = blob.tainted?
+              Ok(None) | Error(_): Unit
+            end
+          end
+          qid = "rlm_#{session_id}_#{seq0}"
+          case Engine.sub_lm_query(
+            db0,
+            cfg,
+            session_id,
+            qid,
+            spent_rlm_usd,
+            net,
+            vault,
+            q,
+            ctx_slice,
+            now
+          )
+            Error(re): return shape_and_record(
+              db0,
+              session_id,
+              seq0,
+              call,
+              Engine.to_text(re),
+              true,
+              sub_taint,
+              [],
+              vault,
+              now
+            )
+            Ok(pair):
+              rec = pair.1
+              tainted_res = sub_taint or rec.tainted?
+              header_note = "[sub_lm #{rec.id} cost=$#{rec.cost_usd.to_text}]\n#{rec.answer}"
+              return shape_and_record_with_cost(
+                pair.0,
+                session_id,
+                seq0,
+                call,
+                header_note,
+                false,
+                tainted_res,
+                [],
+                rec.cost_usd,
+                vault,
+                now
+              )
+          end
+        (_, _): return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          "ctx_query(mode=sub_lm) requires active network & session configuration",
+          true,
+          false,
+          [],
+          vault,
+          now
+        )
       end
     else
       ref_id = args.text_at("ref_id") or ""
@@ -800,6 +1574,10 @@ fn execute_tool_call(
           now
         )
     end
+  else if call.name == "memory"
+    return dispatch_memory(db0, session_id, seq0, call, args, files, cmd, vault, now)
+  else if call.name == "world"
+    return dispatch_world(db0, session_id, seq0, call, args, files, cmd, vault, now)
   else
     return shape_and_record(
       db0,
@@ -814,4 +1592,64 @@ fn execute_tool_call(
       now
     )
   end
+end
+
+## Full context-aware tool dispatcher (supports Mo-RLM `sub_lm` queries, Tier-1 checkpoints,
+## Verified Memory, Speculative Worlds, Recon Impact/Search, and progressive governance discovery).
+fn execute_tool_call_with_context(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  cfg: SessionConfig,
+  spent_rlm_usd: Decimal,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  dispatch_tool_internal(
+    db0,
+    session_id,
+    seq0,
+    call,
+    files,
+    cmd,
+    Some(net),
+    Some(cfg),
+    spent_rlm_usd,
+    vault,
+    seen_governance,
+    now
+  )
+end
+
+## Backwards-compatible tool dispatcher (used in unit tests without live `Network` sub-LM calls).
+fn execute_tool_call(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  dispatch_tool_internal(
+    db0,
+    session_id,
+    seq0,
+    call,
+    files,
+    cmd,
+    None,
+    None,
+    0.to_decimal,
+    vault,
+    seen_governance,
+    now
+  )
 end

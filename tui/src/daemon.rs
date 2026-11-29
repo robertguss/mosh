@@ -65,6 +65,7 @@ impl EphemeralDaemon {
                 cmd.env(k, v);
             }
         }
+        cmd.env("MOSH_INTERNAL_TOKEN", generate_internal_token());
 
         let mut child = cmd.spawn().map_err(|e| {
             let _ = fs::remove_dir_all(&temp_dir);
@@ -272,6 +273,16 @@ pub fn resolve_mo_binary_from(override_val: Option<&str>) -> PathBuf {
 #[must_use]
 pub fn mo_binary() -> PathBuf {
     resolve_mo_binary_from(env::var("MO").ok().as_deref())
+}
+
+/// Generates a per-process token authenticating loopback `/internal/sse` publishes.
+#[must_use]
+pub fn generate_internal_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("mosh_{:08x}_{:024x}", std::process::id(), nanos)
 }
 
 /// Parses `--ready-file` JSON produced by `mo serve`.

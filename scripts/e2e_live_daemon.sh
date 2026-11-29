@@ -82,7 +82,7 @@ if [[ -d "$REPO_ROOT/web/frontend/dist" ]]; then
 fi
 
 cd "$REPO_ROOT"
-"$MO_BIN" serve src/main.mo \
+MOSH_INTERNAL_TOKEN="e2e-internal-tok" "$MO_BIN" serve src/main.mo \
   --port 0 \
   --bind 127.0.0.1 \
   --data "$TMPDIR" \
@@ -151,6 +151,26 @@ echo "$ORIENT_OUT" | grep -q 'python'
 RUN_OUT="$("$MOSH_BIN" --server "$URL" run --session-id e2e --steer "verify live")"
 echo "RUN: $RUN_OUT"
 echo "$RUN_OUT" | grep -q 'Enqueued \[steer\]'
+
+BAD_SSE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/internal/sse" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Mosh-Internal-Token: wrong-tok' \
+  -d '{"topic":"session:e2e","event":"mosh.token.delta","payload":{"delta":"nope"}}')"
+test "$BAD_SSE_CODE" = "401"
+
+GOOD_SSE_OUT="$(curl -fsS -X POST "$URL/internal/sse" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Mosh-Internal-Token: e2e-internal-tok' \
+  -d '{"topic":"session:e2e","event":"mosh.token.delta","payload":{"delta":"hi"}}')"
+echo "$GOOD_SSE_OUT" | grep -q '"ok":true'
+
+CFG_OUT="$(curl -fsS -X POST "$URL/api/sessions/e2e/config" \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"gemini","model_id":"gemini-2.5-flash"}')"
+echo "$CFG_OUT" | grep -q 'gemini-2.5-flash'
+
+CPS_OUT="$(curl -fsS "$URL/api/sessions/e2e/checkpoints")"
+echo "$CPS_OUT" | grep -q '"checkpoints"'
 
 set +e
 curl -sS --max-time 1 -D "$TMPDIR/sse.hdr" -o "$TMPDIR/sse.body" "$URL/api/sessions/e2e/stream"

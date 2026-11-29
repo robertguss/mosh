@@ -8,6 +8,7 @@ ShapeResult(..),
 default_config,
 extract_outline,
 line_diff_summary,
+compact_unified_diff,
 shape_output
 use Crypto
 use Types{OffloadedBlob}
@@ -75,6 +76,28 @@ fn line_diff_summary(old_text: Text, new_text: Text) : Text
     end
   end
   "delta +#{added} -#{removed} lines (#{old_lines.size} -> #{new_lines.size})"
+end
+
+## Emits a bounded unified-style `-`/`+` diff block for surgical edits (capped at `max_lines`).
+fn compact_unified_diff(rel_path: Text, target: Text, replacement: Text, max_lines: Int) : Text
+  cap = Int.max(4, max_lines)
+  half = cap / 2
+  old_lines = target.lines
+  new_lines = replacement.lines
+  var out = ["--- a/#{rel_path}", "+++ b/#{rel_path}"]
+  for line in old_lines.take(half)
+    out = out.append("- #{line}")
+  end
+  if old_lines.size > half
+    out = out.append("- ... (#{old_lines.size - half} more removed lines)")
+  end
+  for line in new_lines.take(half)
+    out = out.append("+ #{line}")
+  end
+  if new_lines.size > half
+    out = out.append("+ ... (#{new_lines.size - half} more added lines)")
+  end
+  out.join("\n")
 end
 
 ## Shapes a tool result deterministically: passes small outputs inline; offloads large outputs to `OffloadedBlob`.

@@ -6,6 +6,7 @@ expose process_session_once, drain_tick, run_session_prompt
 use Api
 use Command
 use Daemon.Server
+use Daemon.SseBus
 use Json
 use Modb.Ledger{Db}
 use Runner.Inbox
@@ -13,7 +14,7 @@ use Runner.Loop
 use Security.Capseal
 use Store.Schema
 use Store.Sessions
-use Types{AgentStepOutcome, InboxKind}
+use Types{AgentStepOutcome, InboxKind, Role, TurnMessage}
 
 fn build_vault_from_env(env: Env) : Capseal.Vault
   var specs = []
@@ -47,14 +48,14 @@ fn build_vault_from_env(env: Env) : Capseal.Vault
   Capseal.from_pairs(specs)
 end
 
-## Executes up to `8` tool-call steps for `session_id` after rehydrating persisted history.
-fn process_session_once(
+fn process_session_with_bus(
   db0: Db,
   session_id: Text,
   net: Network,
   files: Files,
   cmd: Command,
   vault: Capseal.Vault,
+  bus: SseBus.Publisher,
   now: Time
 ) : (Db, Option(AgentStepOutcome))
   pending = case Inbox.list_pending(db0, session_id)
@@ -68,9 +69,32 @@ fn process_session_once(
   case Loop.rehydrate_state(db0, session_id, prompt)
     Error(_): (db0, None)
     Ok(st):
-      (db1, _st1, outcome) = Loop.run_until_paused(db0, st, net, files, cmd, vault, 8, now)
+      (db1, _st1, outcome) = Loop.run_until_paused_with_bus(
+        db0,
+        st,
+        net,
+        files,
+        cmd,
+        vault,
+        bus,
+        8,
+        now
+      )
       (db1, Some(outcome))
   end
+end
+
+## Executes up to `8` tool-call steps for `session_id` after rehydrating persisted history.
+fn process_session_once(
+  db0: Db,
+  session_id: Text,
+  net: Network,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  now: Time
+) : (Db, Option(AgentStepOutcome))
+  process_session_with_bus(db0, session_id, net, files, cmd, vault, SseBus.disabled(net), now)
 end
 
 ## Periodic `mo serve` job handler draining pending inbox prompts across active sessions.
@@ -89,14 +113,15 @@ fn drain_tick(_payload: Json, files: Files, net: Network, cmd: Command, env: Env
     fn(e) Server.ApiStorageFailed(reason: Sessions.to_text(e)) end
   )
   vault = build_vault_from_env(env)
+  bus = SseBus.from_env(env, net)
   for s in sessions
-    (next_db, _out_opt) = process_session_once(db, s.id, net, files, cmd, vault, now)
+    (next_db, _out_opt) = process_session_with_bus(db, s.id, net, files, cmd, vault, bus, now)
     db = next_db
   end
   Ok(Unit)
 end
 
-## Synchronous `POST /api/sessions/:id/run`: enqueues prompt and runs bounded steps immediately.
+## Synchronous `POST /api/sessions/:id/run`: enqueues prompt and runs bounded steps with live SSE.
 fn run_session_prompt(
   req: Api.Request,
   id: Text,
@@ -145,12 +170,43 @@ fn run_session_prompt(
     fn(e) Server.ApiStorageFailed(reason: Inbox.to_text(e)) end
   )
 
+  # Pin the session's cache-warm system prompt once at seq=1 so all subsequent turns stay KV-pinned.
+  existing_msgs = try Sessions.list_messages(db1, id).map_error(
+    fn(e) Server.ApiStorageFailed(reason: Sessions.to_text(e)) end
+  )
+  default_sys = Loop.build_session_system_prompt(db1, files, cmd)
+  db_sys = if existing_msgs.empty?
+    sys_msg = TurnMessage(
+      role: System,
+      text: default_sys,
+      tool_calls: [],
+      tool_result: None,
+      tainted?: false,
+      cache_control: None
+    )
+    try Sessions.append_messages(db1, id, [sys_msg], now).map_error(
+      fn(e) Server.ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  else
+    db1
+  end
+
   vault = build_vault_from_env(env)
-  sys_prompt = "You are Mosh, a surgical, deterministic-first software engineer."
-  st0 = try Loop.rehydrate_state(db1, id, sys_prompt).map_error(
+  bus = SseBus.from_env(env, net)
+  st0 = try Loop.rehydrate_state(db_sys, id, default_sys).map_error(
     fn(e) Server.ApiStorageFailed(reason: e) end
   )
-  (db2, st2, outcome) = Loop.run_until_paused(db1, st0, net, files, cmd, vault, max_steps, now)
+  (db2, st2, outcome) = Loop.run_until_paused_with_bus(
+    db_sys,
+    st0,
+    net,
+    files,
+    cmd,
+    vault,
+    bus,
+    max_steps,
+    now
+  )
 
   sess_json = case Sessions.get_session(db2, id)
     Ok(Some(sm)): sm.to_json

@@ -81,14 +81,16 @@ fn build_request_json(
 end
 
 fn apply_sse_event(acc: StreamAcc, data_json: Text) : StreamAcc
+  var clean_acc = acc
+  clean_acc.last_delta = ""
   trimmed = data_json.trim
   if trimmed.empty? or trimmed == "[DONE]"
-    return acc
+    return clean_acc
   end
   case Json.parse(trimmed)
-    Error(_): return acc
+    Error(_): return clean_acc
     Ok(doc):
-      var next = acc
+      var next = clean_acc
       case doc.list_at("candidates")
         Some(cands):
           if cands.first is Some(c0)
@@ -104,6 +106,7 @@ fn apply_sse_event(acc: StreamAcc, data_json: Text) : StreamAcc
                 for p in parts
                   if p.text_at("text") is Some(t)
                     next.text_buf = "#{next.text_buf}#{t}"
+                    next.last_delta = "#{next.last_delta}#{t}"
                   end
                   case p.get("functionCall")
                     Some(fc):

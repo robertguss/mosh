@@ -85,6 +85,10 @@ export function App(): React.ReactElement {
   const [crawlSummary, setCrawlSummary] = useState("");
   const [steerBody, setSteerBody] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const [liveStream, setLiveStream] = useState("");
+  const [liveTools, setLiveTools] = useState<
+    Array<{ call_id: string; name: string; done: boolean; ok: boolean; summary: string }>
+  >([]);
 
   async function refreshOrient(): Promise<void> {
     try {
@@ -137,6 +141,8 @@ export function App(): React.ReactElement {
   }, [activeSessionId]);
 
   useEffect(() => {
+    setLiveStream("");
+    setLiveTools([]);
     if (typeof EventSource === "undefined") return;
     const es = new EventSource(
       `/api/sessions/${encodeURIComponent(activeSessionId)}/stream`,
@@ -154,6 +160,83 @@ export function App(): React.ReactElement {
         // Ignore non-JSON heartbeat
       }
     };
+    const onTokenDelta = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as { delta?: string };
+        if (parsed.delta) {
+          setLiveStream((prev) => prev + parsed.delta);
+        }
+      } catch {
+        // Ignore malformed delta
+      }
+    };
+    const onToolStart = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as {
+          call_id?: string;
+          name?: string;
+          args_preview?: string;
+        };
+        setLiveTools((prev) => [
+          ...prev,
+          {
+            call_id: parsed.call_id ?? "",
+            name: parsed.name ?? "tool",
+            done: false,
+            ok: true,
+            summary: parsed.args_preview ?? "",
+          },
+        ]);
+        setStatusMsg(`Running tool: ${parsed.name ?? "tool"}...`);
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+    const onToolDone = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as {
+          call_id?: string;
+          name?: string;
+          ok?: boolean;
+          summary?: string;
+        };
+        setLiveTools((prev) =>
+          prev.map((item) =>
+            (parsed.call_id && item.call_id === parsed.call_id) ||
+            (!item.done && item.name === parsed.name)
+              ? {
+                  ...item,
+                  done: true,
+                  ok: parsed.ok ?? true,
+                  summary: parsed.summary ?? item.summary,
+                }
+              : item,
+          ),
+        );
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+    const onGovLoaded = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as { files?: string[] };
+        if (parsed.files?.length) {
+          setStatusMsg(`Auto-loaded governance: ${parsed.files.join(", ")}`);
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+    const onStepDone = () => {
+      setLiveStream("");
+      void refreshSessionsAndEvents(activeSessionId);
+    };
+    const onTurnDone = () => {
+      setLiveStream("");
+      setLiveTools([]);
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Live SSE: Turn completed");
+    };
     const onIndexed = () => {
       void refreshOrient();
       setStatusMsg("Live SSE: Recon index refreshed");
@@ -167,6 +250,12 @@ export function App(): React.ReactElement {
     };
 
     es.addEventListener("mosh.turn", onTurn as EventListener);
+    es.addEventListener("mosh.token.delta", onTokenDelta as EventListener);
+    es.addEventListener("mosh.tool.start", onToolStart as EventListener);
+    es.addEventListener("mosh.tool.done", onToolDone as EventListener);
+    es.addEventListener("mosh.governance.loaded", onGovLoaded as EventListener);
+    es.addEventListener("mosh.step.done", onStepDone);
+    es.addEventListener("mosh.turn.done", onTurnDone);
     es.addEventListener("mosh.recon.indexed", onIndexed);
     es.addEventListener("mosh.world.landed", onWorld);
     es.addEventListener("mosh.world.dropped", onWorld);
@@ -311,6 +400,21 @@ export function App(): React.ReactElement {
             </form>
             {statusMsg && <p className="mono">{statusMsg}</p>}
           </section>
+          {(liveStream || liveTools.length > 0) && (
+            <section className="card" style={{ gridColumn: "1 / -1" }}>
+              <h3>Live Streaming Output ({activeSessionId})</h3>
+              {liveTools.map((t, idx) => (
+                <div key={`${t.call_id}-${idx}`} className="mono">
+                  {t.done ? (t.ok ? "✓" : "✗") : "⚙"} [{t.name}] {t.summary}
+                </div>
+              ))}
+              {liveStream && (
+                <pre className="mono" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>
+                  {liveStream}▌
+                </pre>
+              )}
+            </section>
+          )}
           <section className="card" style={{ gridColumn: "1 / -1" }}>
             <h3>Live SSE Stream ({events.length} events)</h3>
             {events.length === 0 ? (
