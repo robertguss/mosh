@@ -315,11 +315,21 @@ fn execute_speculate(
     }
 
     if req.land_winner {
-        if let Some(winner) = final_spec
+        let winner_opt = final_spec
             .branches
             .iter()
-            .find(|b| b.verify_passed || b.status == "passed")
-        {
+            .find(|b| {
+                (b.verify_passed || b.status == "passed")
+                    && !b.diff_summary.trim().is_empty()
+                    && !b.diff_summary.starts_with("no changes")
+            })
+            .or_else(|| {
+                final_spec
+                    .branches
+                    .iter()
+                    .find(|b| b.verify_passed || b.status == "passed")
+            });
+        if let Some(winner) = winner_opt {
             let landed = http.land_world_winner(&winner.world_id, Some(&final_spec.id), false)?;
             println!(
                 "Landed winner {} ({} file(s): {})",

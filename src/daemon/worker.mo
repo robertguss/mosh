@@ -327,7 +327,14 @@ fn verify_speculative_world(ws_files: Files, ws_cmd: Command) : Bool
   for u in uniforms.take(2)
     if not u.check_cmd.empty?
       prog = u.check_cmd.first or ""
-      args = u.check_cmd.drop(1)
+      var args = u.check_cmd.drop(1)
+      if u.language == "mo" and args.size == 1 and (args.first or "") == "check"
+        if ws_files.exists?("src/main.mo")
+          args = args.append("src/main.mo")
+        else
+          continue
+        end
+      end
       case Command.run(ws_cmd, prog, args, 45.seconds)
         Ok(out):
           if not Command.ok?(out)
