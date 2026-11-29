@@ -412,4 +412,25 @@ mod tests {
         assert_eq!(resolve_mo_binary_from(Some("   ")), PathBuf::from("mo"));
         assert_eq!(resolve_mo_binary_from(None), PathBuf::from("mo"));
     }
+
+    #[test]
+    fn maps_multi_provider_and_local_presets_accurately() {
+        assert!(is_local_provider("ollama"));
+        assert!(is_local_provider("LOCAL"));
+        assert!(is_local_provider("vllm"));
+        assert!(is_local_provider("lmstudio"));
+        assert!(!is_local_provider("openrouter"));
+        assert!(!is_local_provider("deepseek"));
+
+        assert_eq!(provider_env_var("openrouter"), "OPENROUTER_API_KEY");
+        assert_eq!(provider_env_var("deepseek"), "DEEPSEEK_API_KEY");
+        assert_eq!(provider_env_var("ollama"), "LOCAL_NO_AUTH");
+        assert_eq!(provider_env_var("gemini"), "GEMINI_API_KEY");
+        assert_eq!(
+            default_model_for_provider("openrouter"),
+            "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(default_model_for_provider("deepseek"), "deepseek-chat");
+        assert_eq!(default_model_for_provider("ollama"), "qwen2.5-coder:7b");
+    }
 }

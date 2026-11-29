@@ -1969,4 +1969,127 @@ mod tests {
         assert_eq!(spec.branches[0].spent_usd, "0.02");
         server.join().unwrap();
     }
+
+    #[test]
+    fn v04_extensions_diagnostics_delegations_and_live_sse_url_roundtrip() {
+        let mo_style = r#"{"id":"ext_1","module_path":"ext/sum.mo","sha256":"abc","capabilities":["Console"],"exports":[],"risk_level":"medium","proposal_id":null,"approved?":true,"approved_by":"owner","active?":true,"updated_at":"2026-11-29T00:00:00Z"}"#;
+        let dto1: ExtensionDto = serde_json::from_str(mo_style).unwrap();
+        assert!(dto1.approved);
+        assert!(dto1.active);
+        let plain_style = r#"{"id":"ext_2","approved":true,"active":false}"#;
+        let dto2: ExtensionDto = serde_json::from_str(plain_style).unwrap();
+        assert!(dto2.approved);
+        assert!(!dto2.active);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_done = Arc::new(AtomicBool::new(false));
+        let sse_done_srv = Arc::clone(&sse_done);
+        let server = thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let txt = String::from_utf8_lossy(&raw);
+                    if let Some((head, bpart)) = txt.split_once("\r\n\r\n") {
+                        let clen: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if bpart.len() >= clen {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /api/sessions/s1/stream?live_only=1") {
+                    let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: mosh.turn.done\ndata: {}\n\n";
+                    stream.write_all(sse.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    for _ in 0..40 {
+                        if sse_done_srv.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    continue;
+                }
+                let body = if first.starts_with("GET /api/extensions") {
+                    format!(r#"{{"extensions":[{mo_style}]}}"#)
+                } else if first.starts_with("POST /api/extensions/propose") {
+                    r#"{"id":"ext_new","module_path":"ext/new.mo","sha256":"def","capabilities":[],"exports":[],"risk_level":"low","approved?":false,"active?":false}"#.to_string()
+                } else if first.starts_with("POST /api/extensions/ext_new/approve") {
+                    r#"{"id":"ext_new","module_path":"ext/new.mo","sha256":"def","capabilities":[],"exports":[],"risk_level":"low","approved?":true,"approved_by":"owner","active?":true}"#.to_string()
+                } else if first.starts_with("POST /api/extensions/ext_new/disable") {
+                    r#"{"id":"ext_new","module_path":"ext/new.mo","sha256":"def","capabilities":[],"exports":[],"risk_level":"low","approved?":true,"approved_by":"owner","active?":false}"#.to_string()
+                } else if first.starts_with("GET /api/diagnostics?path=src%2Fmain.mo") {
+                    r#"{"ok":true,"path":"src/main.mo","uniforms":[],"output":"0 issues"}"#
+                        .to_string()
+                } else {
+                    r#"{"session_id":"s1","delegations":[{"id":"del_1","parent_session_id":"s1","child_session_id":"del_1_sess","role":"research","prompt":"check","budget_usd":"0.5","status":"completed","summary":"ok","cost_usd":"0.01","tainted?":false}]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        assert_eq!(client.list_extensions().unwrap().len(), 1);
+        let prop = client
+            .propose_extension("ext_new", "ext/new.mo", "owner")
+            .unwrap();
+        assert!(!prop.active);
+        let app = client.approve_extension("ext_new", "owner").unwrap();
+        assert!(app.active);
+        let dis = client.disable_extension("ext_new", "owner").unwrap();
+        assert!(!dis.active);
+
+        let diag = client.diagnostics(Some("src/main.mo")).unwrap();
+        assert!(diag.ok);
+        assert_eq!(diag.output, "0 issues");
+
+        let dels = client.list_delegations("s1").unwrap();
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0].cost_usd, "0.01");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let loop_h = thread::spawn(move || {
+            client.stream_sse_loop_live("s1", &stop_loop, &tx);
+        });
+        let mut saw_done = false;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(3)) {
+            if let StreamMessage::Frame(f) = msg
+                && f.event.as_deref() == Some("mosh.turn.done")
+            {
+                saw_done = true;
+                stop.store(true, Ordering::SeqCst);
+                sse_done.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        assert!(saw_done);
+        let _ = loop_h.join();
+        server.join().unwrap();
+    }
 }

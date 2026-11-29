@@ -3116,4 +3116,130 @@ mod tests {
         assert!(s4.contains("Complete (Tab=accept"));
         assert!(s4.contains("/compact"));
     }
+
+    #[test]
+    fn parses_v04_model_args_highlights_code_handles_mouse_and_renders_v04_modals() {
+        assert_eq!(
+            parse_model_arg("openrouter anthropic/claude-sonnet-4"),
+            (
+                Some("openrouter".to_string()),
+                "anthropic/claude-sonnet-4".to_string()
+            )
+        );
+        assert_eq!(
+            parse_model_arg("openrouter/anthropic/claude-sonnet-4"),
+            (
+                Some("openrouter".to_string()),
+                "anthropic/claude-sonnet-4".to_string()
+            )
+        );
+        assert_eq!(
+            parse_model_arg("ollama/qwen2.5-coder:7b"),
+            (Some("ollama".to_string()), "qwen2.5-coder:7b".to_string())
+        );
+        assert_eq!(
+            parse_model_arg("meta-llama/llama-3.3-70b-instruct"),
+            (None, "meta-llama/llama-3.3-70b-instruct".to_string())
+        );
+
+        let hl = highlight_code_line("mo", "fn main(x: Int) -> Bool // ok");
+        assert!(hl.iter().any(|s| s.style.fg == Some(Color::Magenta)));
+        assert!(hl.iter().any(|s| s.style.fg == Some(Color::DarkGray)));
+
+        let mut app = AppState::new("v04");
+        let rects = LayoutRects {
+            chat: Rect::new(0, 3, 60, 15),
+            orient: Rect::new(60, 3, 40, 8),
+            worlds: Rect::new(60, 11, 40, 7),
+            input: Rect::new(0, 18, 100, 4),
+            approval_modal: Some(Rect::new(10, 8, 60, 8)),
+        };
+        let mut click = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            handle_mouse_event(&mut app, rects, click),
+            MouseAction::None
+        );
+        assert_eq!(app.focus, ActivePanel::Chat);
+
+        app.pending_approval = Some(ApprovalModalState {
+            approval_id: "ap1".into(),
+            tool_name: "shell".into(),
+            risk_level: "high".into(),
+            risk_reason: "run".into(),
+            args_preview: "{}".into(),
+        });
+        click.column = 15;
+        click.row = 10;
+        assert_eq!(
+            handle_mouse_event(&mut app, rects, click),
+            MouseAction::DecideApproval("allow_once")
+        );
+        click.column = 55;
+        assert_eq!(
+            handle_mouse_event(&mut app, rects, click),
+            MouseAction::DecideApproval("deny")
+        );
+        app.pending_approval = None;
+
+        let scroll_up = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse_event(&mut app, rects, scroll_up);
+        assert_eq!(app.scroll_from_bottom, 3);
+
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        app.diagnostics_modal = Some(DiagnosticsModalState {
+            title: "LSP Diagnostics".into(),
+            body: "Uniform mo: exit=0\n0 issues".into(),
+            scroll: 0,
+            path: None,
+        });
+        terminal.draw(|f| render_ui(f, &app)).unwrap();
+        let d_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(d_buf.contains("Mosh v0.4"));
+        assert!(d_buf.contains("LSP Diagnostics"));
+
+        app.diagnostics_modal = None;
+        app.ext_modal = Some(ExtModalState {
+            extensions: vec![ExtensionDto {
+                id: "sum_ext".into(),
+                module_path: "ext/sum.mo".into(),
+                sha256: "abcdef1234567890".into(),
+                capabilities: vec!["Console".into()],
+                exports: Vec::new(),
+                risk_level: "medium".into(),
+                proposal_id: None,
+                approved: true,
+                approved_by: "owner".into(),
+                active: true,
+                updated_at: String::new(),
+            }],
+            selected: 0,
+        });
+        terminal.draw(|f| render_ui(f, &app)).unwrap();
+        let e_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(e_buf.contains("Extensions (j/k=select"));
+        assert!(e_buf.contains("sum_ext [ACTIVE"));
+    }
 }

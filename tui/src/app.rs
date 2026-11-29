@@ -1126,5 +1126,43 @@ mod tests {
         });
         assert!(!app.busy);
         assert!(!app.cancelling);
+
+        // v0.4.0 delegation & extension SSE updates + /ext /diagnostics completions
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.delegation.started".into()),
+            data: r#"{"id":"del_9","role":"research","prompt":"audit","status":"running","cost_usd":"0"}"#.into(),
+        });
+        assert_eq!(app.delegations.len(), 1);
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.delegation.completed".into()),
+            data: r#"{"id":"del_9","role":"research","prompt":"audit","status":"completed","summary":"ok","cost_usd":"0.12","tainted?":true}"#.into(),
+        });
+        assert_eq!(app.delegations[0].status, "completed");
+        assert!(app.delegations[0].tainted);
+
+        app.ext_modal = Some(ExtModalState {
+            extensions: Vec::new(),
+            selected: 0,
+        });
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.extension.updated".into()),
+            data: r#"{"id":"sum_ext","module_path":"ext/sum.mo","sha256":"abc","approved?":true,"active?":true}"#.into(),
+        });
+        assert_eq!(app.ext_modal.as_ref().map(|m| m.extensions.len()), Some(1));
+        app.open_slash_completion("/e");
+        assert!(
+            app.completion
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|i| i.insert_text == "/ext"))
+        );
+        app.open_slash_completion("/di");
+        assert!(
+            app.completion
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|i| i.insert_text == "/diagnostics"))
+        );
     }
 }

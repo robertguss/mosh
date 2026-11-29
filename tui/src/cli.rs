@@ -263,5 +263,47 @@ mod tests {
                 ],
             })
         );
+
+        let with_provider = CliArgs::parse_from(["mosh", "--provider", "ollama"]);
+        assert!(with_provider.model.is_none());
+        assert_eq!(with_provider.provider, "ollama");
+
+        let ext_ls = CliArgs::parse_from(["mosh", "ext", "list"]);
+        assert_eq!(
+            ext_ls.command,
+            Some(Command::Ext {
+                action: ExtAction::List
+            })
+        );
+        let ext_prop = CliArgs::parse_from(["mosh", "ext", "propose", "sum", "ext/sum.mo"]);
+        assert_eq!(
+            ext_prop.command,
+            Some(Command::Ext {
+                action: ExtAction::Propose {
+                    id: "sum".to_string(),
+                    path: "ext/sum.mo".to_string(),
+                }
+            })
+        );
+        let ext_app = CliArgs::parse_from(["mosh", "ext", "approve", "sum", "--reviewer", "admin"]);
+        assert_eq!(
+            ext_app.command,
+            Some(Command::Ext {
+                action: ExtAction::Approve {
+                    id: "sum".to_string(),
+                    reviewer: "admin".to_string(),
+                }
+            })
+        );
+        let ext_dis = CliArgs::parse_from(["mosh", "ext", "disable", "sum"]);
+        assert_eq!(
+            ext_dis.command,
+            Some(Command::Ext {
+                action: ExtAction::Disable {
+                    id: "sum".to_string(),
+                    reviewer: "owner".to_string(),
+                }
+            })
+        );
     }
 }
