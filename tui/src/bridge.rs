@@ -437,7 +437,7 @@ pub fn run_mcp_stdio(args: &McpStdioArgs) -> Result<Value, MoshError> {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "mosh", "version": "0.3.0" }
+            "clientInfo": { "name": "mosh", "version": env!("CARGO_PKG_VERSION") }
         }
     })
     .to_string();

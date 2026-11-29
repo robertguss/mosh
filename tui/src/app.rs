@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::client::{
-    CompleteReplyDto, DelegationDto, McpServerDto, SessionMessageDto, SessionSummary,
+    CompleteReplyDto, DelegationDto, ExtensionDto, McpServerDto, SessionMessageDto, SessionSummary,
     SpeculationDto, TurnEventDto, WorldDto,
 };
 use crate::sse::SseFrame;
@@ -88,6 +88,15 @@ pub struct McpModalState {
     pub selected: usize,
 }
 
+/// Interactive `/ext` verifiable extension manager modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtModalState {
+    /// Registered extensions loaded from `/api/extensions`.
+    pub extensions: Vec<ExtensionDto>,
+    /// Currently highlighted index inside `extensions`.
+    pub selected: usize,
+}
+
 /// Scrollable live LSP / Uniform compiler diagnostics modal state (`/diagnostics [path]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsModalState {
@@ -123,7 +132,7 @@ pub struct CompletionState {
     pub selected: usize,
 }
 
-const SLASH_COMMANDS: [(&str, &str); 16] = [
+const SLASH_COMMANDS: [(&str, &str); 17] = [
     ("/help", "Show keybindings and slash commands"),
     (
         "/diff",
@@ -147,6 +156,10 @@ const SLASH_COMMANDS: [(&str, &str); 16] = [
     (
         "/mcp",
         "Inspect & SHA-256 approve configured .mosh/mcp.json servers",
+    ),
+    (
+        "/ext",
+        "Inspect, approve, or disable verifiable Mo extensions",
     ),
     (
         "/steer",
@@ -230,6 +243,8 @@ pub struct AppState {
     pub diff_modal: Option<DiffModalState>,
     /// Optional interactive `/mcp` approval modal.
     pub mcp_modal: Option<McpModalState>,
+    /// Optional interactive `/ext` verifiable extension modal.
+    pub ext_modal: Option<ExtModalState>,
     /// Optional scrollable `/diagnostics` modal.
     pub diagnostics_modal: Option<DiagnosticsModalState>,
     /// Optional `/` or `@` autocomplete popup.
@@ -281,6 +296,7 @@ impl AppState {
             pending_approval: None,
             diff_modal: None,
             mcp_modal: None,
+            ext_modal: None,
             diagnostics_modal: None,
             completion: None,
             active_speculation: None,
@@ -888,6 +904,28 @@ impl AppState {
             }
             Some("mosh.world.dropped") => {
                 self.status_line = "SSE: speculative world dropped".to_string();
+            }
+            Some("mosh.extension.updated") => {
+                if let Ok(ext) = serde_json::from_str::<ExtensionDto>(&frame.data) {
+                    let st_label = if ext.active {
+                        "active"
+                    } else if ext.approved {
+                        "disabled"
+                    } else {
+                        "pending"
+                    };
+                    self.status_line = format!("Extension {} ({st_label})", ext.id);
+                    if let Some(ref mut modal) = self.ext_modal {
+                        if let Some(existing) = modal.extensions.iter_mut().find(|e| e.id == ext.id)
+                        {
+                            *existing = ext;
+                        } else {
+                            modal.extensions.push(ext);
+                        }
+                    }
+                } else {
+                    self.status_line = "SSE: Extension registry updated".to_string();
+                }
             }
             Some(other) => {
                 self.status_line = format!("SSE event: {other}");

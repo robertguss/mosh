@@ -24,12 +24,12 @@ use ratatui::{Frame, Terminal};
 use crate::MoshError;
 use crate::app::{
     ActivePanel, AppState, ApprovalModalState, CompletionState, DiagnosticsModalState,
-    DiffModalState, McpModalState, SessionsPickerState,
+    DiffModalState, ExtModalState, McpModalState, SessionsPickerState,
 };
 use crate::client::{
-    CompleteReplyDto, CostBreakdownDto, DaemonClient, DelegationDto, FoldReply, GitStatusDto,
-    IndexReply, LandWorldReply, McpServerDto, RunTurnReply, RunWorldReply, SessionMessageDto,
-    SessionSummary, SpeculationDto, StreamMessage, TurnMessageDto,
+    CompleteReplyDto, CostBreakdownDto, DaemonClient, DelegationDto, ExtensionDto, FoldReply,
+    GitStatusDto, IndexReply, LandWorldReply, McpServerDto, RunTurnReply, RunWorldReply,
+    SessionMessageDto, SessionSummary, SpeculationDto, StreamMessage, TurnMessageDto,
 };
 
 #[derive(Debug)]
@@ -60,6 +60,8 @@ enum UiEvent {
     },
     McpServersLoaded(Result<Vec<McpServerDto>, String>),
     McpApproved(Result<Vec<McpServerDto>, String>),
+    ExtensionsLoaded(Result<Vec<ExtensionDto>, String>),
+    ExtensionMutated(Result<Vec<ExtensionDto>, String>),
     SpeculationDone(Result<SpeculationDto, String>),
     WorldWinnerLanded(Result<LandWorldReply, String>),
     DelegationsLoaded(Result<Vec<DelegationDto>, String>),
@@ -672,7 +674,7 @@ pub fn render_ui_with_layout(frame: &mut Frame<'_>, app: &AppState) -> LayoutRec
         taint_badge
     ))
     .style(header_style)
-    .block(Block::default().borders(Borders::ALL).title("Mosh v0.3"));
+    .block(Block::default().borders(Borders::ALL).title("Mosh v0.4"));
     frame.render_widget(telemetry, outer[0]);
 
     // Middle split: Chat left (62%) vs Recon + Worlds right (38%)
@@ -844,6 +846,8 @@ pub fn render_ui_with_layout(frame: &mut Frame<'_>, app: &AppState) -> LayoutRec
         render_diagnostics_modal(frame, diag);
     } else if let Some(ref mcp) = app.mcp_modal {
         render_mcp_modal(frame, mcp);
+    } else if let Some(ref ext) = app.ext_modal {
+        render_ext_modal(frame, ext);
     } else if let Some(ref picker) = app.sessions_modal {
         render_sessions_modal(frame, picker);
     } else {
@@ -1065,6 +1069,72 @@ fn render_mcp_modal(frame: &mut Frame<'_>, mcp: &McpModalState) {
     frame.render_widget(modal, rect);
 }
 
+fn render_ext_modal(frame: &mut Frame<'_>, emodal: &ExtModalState) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(8).clamp(48, 102);
+    let h = u16::try_from(emodal.extensions.len().saturating_add(4))
+        .unwrap_or(14)
+        .clamp(7, area.height.saturating_sub(4).max(7));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, rect);
+    let items: Vec<ListItem<'_>> = if emodal.extensions.is_empty() {
+        vec![ListItem::new(Line::from(
+            "No extensions proposed yet. Use `ext` tool or `mosh ext propose <id> <path>`.",
+        ))]
+    } else {
+        emodal
+            .extensions
+            .iter()
+            .enumerate()
+            .map(|(idx, ext)| {
+                let sel = idx == emodal.selected;
+                let prefix = if sel { "> " } else { "  " };
+                let state = if ext.active {
+                    "ACTIVE"
+                } else if ext.approved {
+                    "DISABLED"
+                } else {
+                    "PENDING"
+                };
+                let caps = if ext.capabilities.is_empty() {
+                    "pure".to_string()
+                } else {
+                    ext.capabilities.join(",")
+                };
+                let short_sha: String = ext.sha256.chars().take(10).collect();
+                let style = if sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if ext.active {
+                    Style::default().fg(Color::Green)
+                } else if ext.approved {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                ListItem::new(Line::from(Span::styled(
+                    format!(
+                        "{prefix}{} [{state} | risk={} | caps={caps} | sha={short_sha}] -> {}",
+                        ext.id, ext.risk_level, ext.module_path
+                    ),
+                    style,
+                )))
+            })
+            .collect()
+    };
+    let modal = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title("Extensions (j/k=select, a=Approve, d=Disable, r=Refresh, Esc/q=close)"),
+    );
+    frame.render_widget(modal, rect);
+}
+
 fn render_completion_popup(frame: &mut Frame<'_>, input_rect: Rect, comp: &CompletionState) {
     if comp.items.is_empty() || input_rect.y < 3 {
         return;
@@ -1238,6 +1308,7 @@ pub fn handle_mouse_event(
                 || app.diff_modal.is_some()
                 || app.diagnostics_modal.is_some()
                 || app.mcp_modal.is_some()
+                || app.ext_modal.is_some()
                 || app.sessions_modal.is_some()
             {
                 return MouseAction::None;
@@ -1613,6 +1684,39 @@ fn spawn_mcp_approve_job(client: DaemonClient, server_id: String, ui_tx: SyncSen
                 .and_then(|_| client.list_mcp_servers())
                 .map_err(|e| e.to_string());
             let _ = ui_tx.send(UiEvent::McpApproved(res));
+        });
+}
+
+fn spawn_ext_list_job(client: DaemonClient, ui_tx: SyncSender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("mosh-extls".to_string())
+        .spawn(move || {
+            let res = client.list_extensions().map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiEvent::ExtensionsLoaded(res));
+        });
+}
+
+fn spawn_ext_approve_job(client: DaemonClient, id: String, ui_tx: SyncSender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("mosh-extapp".to_string())
+        .spawn(move || {
+            let res = client
+                .approve_extension(&id, "owner")
+                .and_then(|_| client.list_extensions())
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiEvent::ExtensionMutated(res));
+        });
+}
+
+fn spawn_ext_disable_job(client: DaemonClient, id: String, ui_tx: SyncSender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("mosh-extdis".to_string())
+        .spawn(move || {
+            let res = client
+                .disable_extension(&id, "owner")
+                .and_then(|_| client.list_extensions())
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiEvent::ExtensionMutated(res));
         });
 }
 
@@ -2104,6 +2208,23 @@ fn run_event_loop(
                 UiEvent::McpServersLoaded(Err(err)) | UiEvent::McpApproved(Err(err)) => {
                     app.status_line = format!("MCP error: {err}");
                 }
+                UiEvent::ExtensionsLoaded(Ok(extensions))
+                | UiEvent::ExtensionMutated(Ok(extensions)) => {
+                    app.status_line = format!("Loaded {} extension(s)", extensions.len());
+                    let prev_sel = app.ext_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+                    let selected = if extensions.is_empty() {
+                        0
+                    } else {
+                        prev_sel.min(extensions.len() - 1)
+                    };
+                    app.ext_modal = Some(ExtModalState {
+                        extensions,
+                        selected,
+                    });
+                }
+                UiEvent::ExtensionsLoaded(Err(err)) | UiEvent::ExtensionMutated(Err(err)) => {
+                    app.status_line = format!("Extension error: {err}");
+                }
                 UiEvent::SpeculationDone(Ok(spec)) => {
                     let lines: Vec<String> = spec
                         .branches
@@ -2227,6 +2348,7 @@ fn run_event_loop(
                     && app.diff_modal.is_none()
                     && app.diagnostics_modal.is_none()
                     && app.mcp_modal.is_none()
+                    && app.ext_modal.is_none()
                     && app.sessions_modal.is_none()
                     && app.focus == ActivePanel::Input
                 {
@@ -2385,6 +2507,49 @@ fn run_event_loop(
                     }
                     _ => {
                         app.mcp_modal = Some(mmodal);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(mut emodal) = app.ext_modal.take() {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        app.status_line = "Closed extension manager".to_string();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        emodal.selected = emodal.selected.saturating_sub(1);
+                        app.ext_modal = Some(emodal);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if emodal.selected + 1 < emodal.extensions.len() {
+                            emodal.selected += 1;
+                        }
+                        app.ext_modal = Some(emodal);
+                    }
+                    KeyCode::Char('a') | KeyCode::Enter => {
+                        let sel_id = emodal.extensions.get(emodal.selected).map(|e| e.id.clone());
+                        app.ext_modal = Some(emodal);
+                        if let Some(id) = sel_id {
+                            app.status_line = format!("Approving extension {id}...");
+                            spawn_ext_approve_job(client.clone(), id, ui_tx.clone());
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        let sel_id = emodal.extensions.get(emodal.selected).map(|e| e.id.clone());
+                        app.ext_modal = Some(emodal);
+                        if let Some(id) = sel_id {
+                            app.status_line = format!("Disabling extension {id}...");
+                            spawn_ext_disable_job(client.clone(), id, ui_tx.clone());
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        app.status_line = "Refreshing extensions...".to_string();
+                        app.ext_modal = Some(emodal);
+                        spawn_ext_list_job(client.clone(), ui_tx.clone());
+                    }
+                    _ => {
+                        app.ext_modal = Some(emodal);
                     }
                 }
                 continue;
@@ -2592,7 +2757,7 @@ fn run_event_loop(
                         break;
                     } else if raw == "/help" {
                         app.status_line =
-                            "/diff /diagnostics /status /compact /cost /delegations /speculate /mcp /steer /undo /sessions /model /quit"
+                            "/diff /diagnostics /status /compact /cost /delegations /speculate /mcp /ext /steer /undo /sessions /model /quit"
                                 .to_string();
                     } else if raw == "/cancel" {
                         if app.busy && !app.cancelling {
@@ -2633,6 +2798,9 @@ fn run_event_loop(
                     } else if raw == "/mcp" {
                         app.status_line = "Loading .mosh/mcp.json servers...".to_string();
                         spawn_mcp_list_job(client.clone(), ui_tx.clone());
+                    } else if raw == "/ext" || raw == "/extensions" {
+                        app.status_line = "Loading verifiable extensions...".to_string();
+                        spawn_ext_list_job(client.clone(), ui_tx.clone());
                     } else if let Some(rest) = raw.strip_prefix("/diagnostics") {
                         let trimmed = rest.trim();
                         let path_opt = if trimmed.is_empty() {

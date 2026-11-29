@@ -12,6 +12,7 @@ execute_tool_call_with_context,
 execute_tool_call_v3
 use Command
 use Context.Shaper
+use Extensions.Host
 use Json
 use Modb.Ledger{Db}
 use Modb.Table
@@ -1635,6 +1636,162 @@ fn dispatch_mcp(
   end
 end
 
+fn dispatch_ext(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  if call.name.starts_with?("ext:")
+    eid = (call.name.drop_prefix("ext:") or "").trim
+    if eid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "missing extension id after 'ext:'",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    in_json = case args.text_at("args_json")
+      Some(s): s
+      None: args.text_at("input_json") or call.arguments_json
+    end
+    return case Host.execute_extension(db0, files, cmd, eid, in_json)
+      Error(ee): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Host.to_text(ee),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(out): shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  end
+
+  action = (args.text_at("action") or "list").trim.ascii_lowercase
+  if action == "propose"
+    eid = (args.text_at("id") or "").trim
+    mpath = (args.text_at("module_path") or "").trim
+    if eid.empty? or mpath.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "ext propose requires non-empty 'id' and 'module_path'",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    return case Host.propose_extension(db0, files, cmd, eid, mpath, "mosh:#{session_id}", None, now)
+      Error(ee): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Host.to_text(ee),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(pair):
+        rec = pair.1
+        summary = "Proposed extension '#{rec.id}' (sha256=#{rec.sha256}, risk=#{rec.risk_level}, status=pending_admin_approval). Approve via /ext or `mosh ext approve #{rec
+          .id}`."
+        shape_and_record(pair.0, session_id, seq0, call, summary, false, false, [], vault, now)
+    end
+  else if action == "run"
+    eid = (args.text_at("id") or "").trim
+    if eid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "ext run requires non-empty 'id'",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    in_json = case args.text_at("args_json")
+      Some(s): s
+      None: args.text_at("input_json") or "{}"
+    end
+    return case Host.execute_extension(db0, files, cmd, eid, in_json)
+      Error(ee): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Host.to_text(ee),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(out): shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  else
+    return case Host.list_all_extensions(db0)
+      Error(ee): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Host.to_text(ee),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(xs):
+        var lines = []
+        for x in xs
+          st_txt = if x.active?
+            "ACTIVE"
+          else if x.approved?
+            "DISABLED"
+          else
+            "PENDING_APPROVAL"
+          end
+          caps_txt = if x.capabilities.empty?: "pure" else: x.capabilities.join(",")
+          lines = lines.append(
+            "- #{x.id} [#{st_txt} | risk=#{x.risk_level} | caps=#{caps_txt}] #{x.module_path} (sha256=#{x
+              .sha256})"
+          )
+        end
+        out = if lines.empty?: "no extensions registered" else: lines.join("\n")
+        shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  end
+end
+
 fn dispatch_tool_internal(
   db0: Db,
   session_id: Text,
@@ -2159,6 +2316,8 @@ fn dispatch_tool_internal(
       vault,
       now
     )
+  else if call.name == "ext" or call.name.starts_with?("ext:")
+    return dispatch_ext(db0, session_id, seq0, call, args, files, cmd, vault, now)
   else if call.name == "delegate"
     return shape_and_record(
       db0,

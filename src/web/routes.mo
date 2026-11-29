@@ -11,6 +11,7 @@ sessions_index,
 session_show,
 recon_index,
 worlds_index,
+extensions_index,
 session_sse_feed,
 search_memories,
 export_verified_backup
@@ -18,6 +19,7 @@ use Api
 use Arvo.Auth
 use Arvo.Inertia
 use Arvo.Sse
+use Extensions.Host
 use Json
 use Modb.Ledger
 use Modb.Table
@@ -195,6 +197,29 @@ fn worlds_index(req: Api.Request, rf: ReadFiles, env: Env) : Result(Api.Response
   end
   Ok(
     Inertia.render(req, cfg, "Worlds/Index", {"worlds": Json.Array(ws_json)}, shared_props(viewer))
+  )
+end
+
+fn extensions_index(req: Api.Request, rf: ReadFiles, env: Env) : Result(Api.Response, WebError)
+  viewer = try authorize_viewer(req, env)
+  cfg = companion_config(rf)
+  var exts_json = []
+  case try open_ro(rf)
+    Some(db):
+      case Host.list_all_extensions(db)
+        Ok(xs): exts_json = xs.map(fn(x) x.to_json end)
+        Error(_): Unit
+      end
+    None: Unit
+  end
+  Ok(
+    Inertia.render(
+      req,
+      cfg,
+      "Extensions/Index",
+      {"extensions": Json.Array(exts_json)},
+      shared_props(viewer)
+    )
   )
 end
 

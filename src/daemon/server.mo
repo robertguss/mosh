@@ -1,7 +1,7 @@
-## Local-First Mosh HTTP/SSE API Handlers (`mo serve`, `v0.3.0`):
+## Local-First Mosh HTTP/SSE API Handlers (`mo serve`, `v0.4.0`):
 ## Enforces `ReadFiles`-only isolation on `GET` endpoints and routes mutations
 ## through ACID `Modb.Ledger`, `Runner.Inbox`, `Security.Approvals`, `Runner.Loop`,
-## `Runner.McpClient`, `Worlds.Projection`, and `Worlds.Speculate`.
+## `Runner.McpClient`, `Extensions.Host`, `Worlds.Projection`, and `Worlds.Speculate`.
 module Daemon.Server
 expose DaemonError(..),
 to_text,
@@ -38,7 +38,11 @@ list_worlds,
 world_diff,
 land_world,
 drop_world,
+list_extensions,
+propose_extension,
 approve_extension,
+approve_extension_by_id,
+disable_extension_by_id,
 publish_internal_sse
 use Api
 use Command
@@ -1472,6 +1476,73 @@ fn drop_world(req: Api.Request, id: Text, files: Files, cmd: Command, clock: Clo
   end
 end
 
+## `ReadFiles`-only GET `/api/extensions` — lists verified/pending/disabled Mo extensions.
+fn list_extensions(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  if not rf.exists?(Schema.state_file_path)
+    return Ok(Api.json_response(200, empty_list_json("extensions")))
+  end
+  db = try open_db_ro(rf)
+  exts = try Host.list_all_extensions(db).map_error(
+    fn(ee) ApiStorageFailed(reason: Host.to_text(ee)) end
+  )
+  var items = []
+  for x in exts
+    items = items.append(x.to_json)
+  end
+  Ok(Api.json_response(200, Json.Object({"extensions": Json.Array(items)})))
+end
+
+## POST `/api/extensions/propose` — verifies a workspace `.mo` extension and registers it pending admin approval.
+fn propose_extension(req: Api.Request, files: Files, cmd: Command, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = try parse_req_json(req)
+  eid = (doc.text_at("id") or "").trim
+  mpath = (doc.text_at("module_path") or "").trim
+  if eid.empty? or mpath.empty?
+    return Error(ApiBadRequest(reason: "extension 'id' and 'module_path' are required"))
+  end
+  proposer = (doc.text_at("proposer") or "owner").trim
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  case Host.propose_extension(db, files, cmd, eid, mpath, proposer, None, now)
+    Error(ee): Error(ApiConflict(reason: Host.to_text(ee)))
+    Ok(pair):
+      payload = pair.1.to_json
+      res = Api.json_response(200, payload)
+      Ok(Api.with_sse_publish_json(res, "sessions", "mosh.extension.updated", payload))
+  end
+end
+
+fn approve_extension_with_id(req: Api.Request, eid: Text, files: Files, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = case parse_req_json(req)
+    Ok(j): j
+    Error(_): Json.Object({})
+  end
+  reviewer = (doc.text_at("reviewer") or "owner").trim
+  is_admin? = case doc.bool_at("is_admin")
+    Some(b): b
+    None: true
+  end
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  case Host.approve_extension(db, eid, reviewer, is_admin?, now)
+    Error(ee): Error(ApiConflict(reason: Host.to_text(ee)))
+    Ok(pair):
+      payload = pair.1.to_json
+      res = Api.json_response(200, payload)
+      Ok(Api.with_sse_publish_json(res, "sessions", "mosh.extension.updated", payload))
+  end
+end
+
 ## POST `/api/extensions/approve`
 fn approve_extension(req: Api.Request, files: Files, clock: Clock) : Result(
   Api.Response,
@@ -1490,7 +1561,41 @@ fn approve_extension(req: Api.Request, files: Files, clock: Clock) : Result(
   )
   case Host.approve_extension(db, eid, reviewer, is_admin?, now)
     Error(ee): Error(ApiConflict(reason: Host.to_text(ee)))
-    Ok(pair): Ok(Api.json_response(200, pair.1.to_json))
+    Ok(pair):
+      payload = pair.1.to_json
+      res = Api.json_response(200, payload)
+      Ok(Api.with_sse_publish_json(res, "sessions", "mosh.extension.updated", payload))
+  end
+end
+
+## POST `/api/extensions/:id/approve`
+fn approve_extension_by_id(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  approve_extension_with_id(req, id.trim, files, clock)
+end
+
+## POST `/api/extensions/:id/disable`
+fn disable_extension_by_id(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = case parse_req_json(req)
+    Ok(j): j
+    Error(_): Json.Object({})
+  end
+  reviewer = (doc.text_at("reviewer") or "owner").trim
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  case Host.disable_extension(db, id.trim, reviewer, now)
+    Error(ee): Error(ApiConflict(reason: Host.to_text(ee)))
+    Ok(pair):
+      payload = pair.1.to_json
+      res = Api.json_response(200, payload)
+      Ok(Api.with_sse_publish_json(res, "sessions", "mosh.extension.updated", payload))
   end
 end
 

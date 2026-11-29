@@ -1,4 +1,4 @@
-## Mosh Local-First `mo serve` Daemon Entrypoint (`v0.3.0`).
+## Mosh Local-First `mo serve` Daemon Entrypoint (`v0.4.0`).
 module Main
 use Daemon.Server
 use Daemon.Worker
@@ -31,6 +31,7 @@ api
     get "/sessions/:id/sse" Routes.session_sse_feed
     get "/recon" Routes.recon_index
     get "/worlds" Routes.worlds_index
+    get "/extensions" Routes.extensions_index
     get "/search" Routes.search_memories
     get "/backup" Routes.export_verified_backup
   end
@@ -67,7 +68,11 @@ api
   end
 
   scope "/api/extensions"
+    get "" Server.list_extensions
+    post "/propose" Server.propose_extension
     post "/approve" Server.approve_extension
+    post "/:id/approve" Server.approve_extension_by_id
+    post "/:id/disable" Server.disable_extension_by_id
   end
 
   job "mosh.worker.drain" Worker.drain_tick every 5.seconds

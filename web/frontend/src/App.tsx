@@ -66,6 +66,22 @@ interface DelegationItem {
   tainted?: boolean;
 }
 
+interface ExtensionItem {
+  id: string;
+  module_path: string;
+  sha256: string;
+  capabilities: string[];
+  exports: string[];
+  risk_level: string;
+  proposal_id?: string | null;
+  "approved?"?: boolean;
+  approved?: boolean;
+  approved_by?: string;
+  "active?"?: boolean;
+  active?: boolean;
+  updated_at?: string;
+}
+
 interface WorldDiffState {
   world_id: string;
   summary: string;
@@ -99,6 +115,7 @@ interface InertiaPayload {
     worlds?: WorldRec[];
     memories?: MemoryHit[];
     delegations?: DelegationItem[];
+    extensions?: ExtensionItem[];
   };
 }
 
@@ -115,12 +132,14 @@ function readInitialInertia(): InertiaPayload {
 
 export function App(): React.ReactElement {
   const initial = readInitialInertia();
-  const [tab, setTab] = useState<"sessions" | "recon" | "worlds">(
+  const [tab, setTab] = useState<"sessions" | "recon" | "worlds" | "extensions">(
     initial.component?.startsWith("Recon")
       ? "recon"
       : initial.component?.startsWith("Worlds")
         ? "worlds"
-        : "sessions",
+        : initial.component?.startsWith("Extensions")
+          ? "extensions"
+          : "sessions",
   );
   const [sessions, setSessions] = useState<SessionMeta[]>(initial.props?.sessions ?? []);
   const [activeSessionId, setActiveSessionId] = useState<string>(
@@ -145,6 +164,9 @@ export function App(): React.ReactElement {
   const [delegations, setDelegations] = useState<DelegationItem[]>(
     initial.props?.delegations ?? [],
   );
+  const [extensions, setExtensions] = useState<ExtensionItem[]>(
+    initial.props?.extensions ?? [],
+  );
   const [selectedDiff, setSelectedDiff] = useState<WorldDiffState | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
@@ -165,6 +187,17 @@ export function App(): React.ReactElement {
       if (!r.ok) return;
       const d = (await r.json()) as { worlds?: WorldRec[] };
       if (d.worlds) setWorlds(d.worlds);
+    } catch {
+      // Ignore transient daemon poll error
+    }
+  }
+
+  async function refreshExtensions(): Promise<void> {
+    try {
+      const r = await fetch("/api/extensions");
+      if (!r.ok) return;
+      const d = (await r.json()) as { extensions?: ExtensionItem[] };
+      if (d.extensions) setExtensions(d.extensions);
     } catch {
       // Ignore transient daemon poll error
     }
@@ -212,6 +245,7 @@ export function App(): React.ReactElement {
   useEffect(() => {
     void refreshOrient();
     void refreshWorlds();
+    void refreshExtensions();
     void refreshSessionsAndEvents(activeSessionId);
   }, [activeSessionId]);
 
@@ -367,6 +401,10 @@ export function App(): React.ReactElement {
         // Ignore malformed payload
       }
     };
+    const onExtensionUpdated = () => {
+      void refreshExtensions();
+      setStatusMsg("Live SSE: Extension registry updated");
+    };
 
     es.addEventListener("mosh.turn", onTurn as EventListener);
     es.addEventListener("mosh.token.delta", onTokenDelta as EventListener);
@@ -384,6 +422,7 @@ export function App(): React.ReactElement {
     es.addEventListener("mosh.speculate.updated", onSpeculateUpdated);
     es.addEventListener("mosh.delegation.started", onDelegationEvent as EventListener);
     es.addEventListener("mosh.delegation.completed", onDelegationEvent as EventListener);
+    es.addEventListener("mosh.extension.updated", onExtensionUpdated);
     es.addEventListener("mosh.recon.indexed", onIndexed);
     es.addEventListener("mosh.world.landed", onWorld);
     es.addEventListener("mosh.world.dropped", onWorld);
@@ -457,6 +496,27 @@ export function App(): React.ReactElement {
       res.ok ? `World ${worldId} -> ${action}ed` : `World ${action} HTTP ${res.status}`,
     );
     await refreshWorlds();
+  }
+
+  async function actOnExtension(id: string, action: "approve" | "disable"): Promise<void> {
+    setBusyAction(true);
+    try {
+      const payload =
+        action === "approve"
+          ? { reviewer: "owner", is_admin: true }
+          : { reviewer: "owner" };
+      const res = await fetch(`/api/extensions/${encodeURIComponent(id)}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      setStatusMsg(
+        res.ok ? `Extension ${id} -> ${action}d` : `Extension ${action} HTTP ${res.status}`,
+      );
+      await refreshExtensions();
+    } finally {
+      setBusyAction(false);
+    }
   }
 
   async function cancelTurn(): Promise<void> {
@@ -545,6 +605,12 @@ export function App(): React.ReactElement {
             onClick={() => setTab("worlds")}
           >
             Worlds
+          </button>
+          <button
+            className={`tab ${tab === "extensions" ? "active" : ""}`}
+            onClick={() => setTab("extensions")}
+          >
+            Extensions ({extensions.length})
           </button>
           <a className="tab" href="/app/backup">
             Verified Backup
@@ -826,6 +892,75 @@ export function App(): React.ReactElement {
               </pre>
             </section>
           )}
+        </div>
+      )}
+
+      {tab === "extensions" && (
+        <div className="grid">
+          <section className="card" style={{ gridColumn: "1 / -1" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3>Verifiable Self-Growing Extensions ({extensions.length})</h3>
+              <button className="tab" onClick={() => void refreshExtensions()}>
+                Refresh
+              </button>
+            </div>
+            {extensions.length === 0 ? (
+              <p className="mono">
+                No extensions proposed yet. Use the `ext` tool or `mosh ext propose &lt;id&gt;
+                &lt;path&gt;`.
+              </p>
+            ) : (
+              extensions.map((ext) => {
+                const isApproved = ext.approved ?? ext["approved?"] ?? false;
+                const isActive = ext.active ?? ext["active?"] ?? false;
+                const statusLabel = isActive ? "ACTIVE" : isApproved ? "DISABLED" : "PENDING";
+                const shortSha = (ext.sha256 ?? "").slice(0, 12);
+                const caps = ext.capabilities?.length ? ext.capabilities.join(", ") : "pure";
+                return (
+                  <div
+                    key={ext.id}
+                    className="mono"
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "6px 0",
+                      borderBottom: "1px solid #222",
+                    }}
+                  >
+                    <div>
+                      <strong>{ext.id}</strong>{" "}
+                      <span className={`badge ${isActive ? "ok" : ""}`}>{statusLabel}</span>{" "}
+                      <span className="badge">risk:{ext.risk_level}</span> [{caps}]{" "}
+                      <code>{ext.module_path}</code> (sha256={shortSha})
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {!isActive && (
+                        <button
+                          className="primary"
+                          disabled={busyAction}
+                          onClick={() => void actOnExtension(ext.id, "approve")}
+                        >
+                          Approve
+                        </button>
+                      )}
+                      {isActive && (
+                        <button
+                          className="tab"
+                          disabled={busyAction}
+                          onClick={() => void actOnExtension(ext.id, "disable")}
+                        >
+                          Disable
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+            {statusMsg && <p className="mono">{statusMsg}</p>}
+          </section>
         </div>
       )}
     </div>

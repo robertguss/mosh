@@ -590,6 +590,51 @@ pub struct DelegationsListReply {
     pub delegations: Vec<DelegationDto>,
 }
 
+/// Verified self-growing Mo extension metadata returned by `/api/extensions*`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionDto {
+    /// Extension identifier.
+    pub id: String,
+    /// Workspace-relative `.mo` module path.
+    #[serde(default)]
+    pub module_path: String,
+    /// Verified SHA-256 hex digest at proposal/approval time.
+    #[serde(default)]
+    pub sha256: String,
+    /// Capabilities extracted via `mo index --json`.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Exported symbol names extracted via `mo index --json`.
+    #[serde(default)]
+    pub exports: Vec<String>,
+    /// Risk tier (`low`, `medium`, `high`).
+    #[serde(default)]
+    pub risk_level: String,
+    /// Optional linked `Modb.Proposals` governance proposal ID.
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    /// Whether an admin approved the extension.
+    #[serde(default, rename = "approved?", alias = "approved")]
+    pub approved: bool,
+    /// Principal who last approved or disabled the extension.
+    #[serde(default)]
+    pub approved_by: String,
+    /// Whether the extension is currently hot-activated for execution.
+    #[serde(default, rename = "active?", alias = "active")]
+    pub active: bool,
+    /// ISO-8601 last update timestamp.
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Wrapper returned by `GET /api/extensions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionsListReply {
+    /// Registered extensions sorted by ID.
+    #[serde(default)]
+    pub extensions: Vec<ExtensionDto>,
+}
+
 /// Turn event item returned by `/api/sessions/:id/events`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnEventDto {
@@ -1134,6 +1179,59 @@ impl DaemonClient {
         })
         .to_string();
         let raw = self.request("POST", "/api/mcp/approve", Some(&payload))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lists verified, pending, and disabled Mo extensions via `GET /api/extensions`.
+    pub fn list_extensions(&self) -> Result<Vec<ExtensionDto>, MoshError> {
+        let raw = self.request("GET", "/api/extensions", None)?;
+        let rep: ExtensionsListReply = serde_json::from_str(&raw)?;
+        Ok(rep.extensions)
+    }
+
+    /// Verifies and proposes a workspace `.mo` extension via `POST /api/extensions/propose`.
+    pub fn propose_extension(
+        &self,
+        id: &str,
+        module_path: &str,
+        proposer: &str,
+    ) -> Result<ExtensionDto, MoshError> {
+        let payload = serde_json::json!({
+            "id": id,
+            "module_path": module_path,
+            "proposer": proposer,
+        })
+        .to_string();
+        let raw = self.request("POST", "/api/extensions/propose", Some(&payload))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Admin-approves and hot-activates an extension via `POST /api/extensions/:id/approve`.
+    pub fn approve_extension(&self, id: &str, reviewer: &str) -> Result<ExtensionDto, MoshError> {
+        let payload = serde_json::json!({
+            "reviewer": reviewer,
+            "is_admin": true,
+        })
+        .to_string();
+        let raw = self.request(
+            "POST",
+            &format!("/api/extensions/{}/approve", id.trim()),
+            Some(&payload),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Disables an extension via `POST /api/extensions/:id/disable`.
+    pub fn disable_extension(&self, id: &str, reviewer: &str) -> Result<ExtensionDto, MoshError> {
+        let payload = serde_json::json!({
+            "reviewer": reviewer,
+        })
+        .to_string();
+        let raw = self.request(
+            "POST",
+            &format!("/api/extensions/{}/disable", id.trim()),
+            Some(&payload),
+        )?;
         Ok(serde_json::from_str(&raw)?)
     }
 

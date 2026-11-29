@@ -77,6 +77,22 @@ fn classify_tool_risk(call: ToolCall) : Option((Text, Text, Text))
     else
       None
     end
+  else if call.name == "ext"
+    act = (args.text_at("action") or "list").trim.ascii_lowercase
+    if act == "run"
+      eid = (args.text_at("id") or "").trim
+      scope = if eid.empty?: "ext" else: "ext:#{eid}"
+      Some((scope, "medium", "Execute verified Mo extension '#{eid}' in sandbox"))
+    else if act == "propose"
+      mp = (args.text_at("module_path") or "").trim
+      Some(("ext:propose", "low", "Propose & verify Mo extension '#{mp}'"))
+    else
+      None
+    end
+  else if call.name.starts_with?("ext:")
+    eid = (call.name.drop_prefix("ext:") or "").trim
+    scope = if eid.empty?: "ext" else: "ext:#{eid}"
+    Some((scope, "medium", "Execute verified Mo extension '#{eid}' in sandbox"))
   else
     None
   end

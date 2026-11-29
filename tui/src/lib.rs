@@ -415,6 +415,60 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
             println!("{report}");
             Ok(())
         }
+        Some(cli::Command::Ext { action }) => {
+            let (url, _managed) = resolve_server(args.server, cwd)?;
+            let http = client::DaemonClient::new(&url)?;
+            match action {
+                cli::ExtAction::List => {
+                    let exts = http.list_extensions()?;
+                    if exts.is_empty() {
+                        println!("No extensions registered.");
+                    } else {
+                        for x in exts {
+                            let status = if x.active {
+                                "ACTIVE"
+                            } else if x.approved {
+                                "DISABLED"
+                            } else {
+                                "PENDING"
+                            };
+                            let caps = if x.capabilities.is_empty() {
+                                "pure".to_string()
+                            } else {
+                                x.capabilities.join(",")
+                            };
+                            let short_sha: String = x.sha256.chars().take(12).collect();
+                            println!(
+                                "{} [{} | risk={} | caps={}] {} (sha256={}...)",
+                                x.id, status, x.risk_level, caps, x.module_path, short_sha
+                            );
+                        }
+                    }
+                }
+                cli::ExtAction::Propose { id, path } => {
+                    let rec = http.propose_extension(&id, &path, "owner")?;
+                    println!(
+                        "Proposed {} [risk={} | sha256={}] -> pending admin approval",
+                        rec.id, rec.risk_level, rec.sha256
+                    );
+                }
+                cli::ExtAction::Approve { id, reviewer } => {
+                    let rec = http.approve_extension(&id, &reviewer)?;
+                    println!(
+                        "Approved & activated {} [approved_by={} | active={}]",
+                        rec.id, rec.approved_by, rec.active
+                    );
+                }
+                cli::ExtAction::Disable { id, reviewer } => {
+                    let rec = http.disable_extension(&id, &reviewer)?;
+                    println!(
+                        "Disabled {} [by={} | active={}]",
+                        rec.id, rec.approved_by, rec.active
+                    );
+                }
+            }
+            Ok(())
+        }
         Some(cli::Command::Orient { refresh }) => {
             let (url, managed) = resolve_server(args.server, cwd)?;
             let http = client::DaemonClient::new(&url)?;

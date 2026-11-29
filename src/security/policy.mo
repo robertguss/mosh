@@ -274,6 +274,15 @@ fn check_hard_invariants(call: ToolCall, args: Json) : Option(Text)
         Ok(_): Unit
       end
     end
+  else if call.name == "ext"
+    case args.text_at("module_path")
+      Some(raw_p) if not raw_p.trim.empty?:
+        case Confinement.resolve_under_workspace(raw_p)
+          Error(ce): return Some(Confinement.to_text(ce))
+          Ok(_): Unit
+        end
+      Some(_) | None: Unit
+    end
   end
   None
 end

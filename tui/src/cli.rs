@@ -111,6 +111,11 @@ pub enum Command {
     },
     /// Check local runtime toolchain & API credential readiness.
     Doctor,
+    /// Manage self-growing verifiable Mo extensions (`list`, `propose`, `approve`, `disable`).
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
+    },
     /// Internal stdio LSP JSON-RPC bridge invoked by Mosh `Uniforms.Lsp`.
     #[command(name = "_lsp-query", hide = true)]
     InternalLspQuery {
@@ -142,6 +147,36 @@ pub enum Command {
         env_pairs: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+}
+
+/// Extension management subcommands under `mosh ext`.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum ExtAction {
+    /// List registered extensions, capabilities, SHA-256 hashes, and active state.
+    List,
+    /// Inspect (`mo index/check/test`) and propose a workspace `.mo` extension.
+    Propose {
+        /// Unique extension identifier.
+        id: String,
+        /// Workspace-relative `.mo` module path.
+        path: String,
+    },
+    /// Admin-approve and hot-activate a proposed extension.
+    Approve {
+        /// Extension identifier.
+        id: String,
+        /// Approving principal identifier.
+        #[arg(long, default_value = "owner")]
+        reviewer: String,
+    },
+    /// Disable an active or pending extension.
+    Disable {
+        /// Extension identifier.
+        id: String,
+        /// Disabling principal identifier.
+        #[arg(long, default_value = "owner")]
+        reviewer: String,
     },
 }
 
