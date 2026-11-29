@@ -12,6 +12,7 @@ pub mod ui;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -345,11 +346,21 @@ fn execute_speculate(
 /// Executes parsed CLI command and returns clean status exit or `MoshError`.
 pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
     let cwd = Path::new(".");
+    let eff_model = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| daemon::default_model_for_provider(&args.provider))
+        .to_string();
     match args.command {
         None => {
-            if !daemon::has_any_api_key() && args.server.is_none() {
+            if !daemon::is_local_provider(&args.provider)
+                && !daemon::has_any_api_key()
+                && args.server.is_none()
+            {
                 eprintln!(
-                    "Note: No API key found in env or ~/.config/mosh/env. Run `mosh login` to save one."
+                    "Note: No API key found in env or ~/.config/mosh/env. Run `mosh login` or use `--provider ollama`."
                 );
             }
             let (url, _managed) = resolve_server(args.server, cwd)?;
@@ -359,7 +370,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &http,
                     &args.session,
                     &args.provider,
-                    &args.model,
+                    &eff_model,
                     &prompt,
                     true,
                     args.auto_approve,
@@ -369,12 +380,18 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &url,
                     &args.session,
                     &args.provider,
-                    &args.model,
+                    &eff_model,
                     args.auto_approve,
                 )
             }
         }
         Some(cli::Command::Login { provider, key }) => {
+            if daemon::is_local_provider(&provider) {
+                println!(
+                    "Local provider '{provider}' uses loopback endpoints with no API key required (run e.g. `mosh --provider {provider}`)."
+                );
+                return Ok(());
+            }
             let env_name = daemon::provider_env_var(&provider);
             let raw_key = match key {
                 Some(k) => k,
@@ -453,7 +470,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &session_id,
                     &session_id,
                     &args.provider,
-                    &args.model,
+                    &eff_model,
                 );
                 let item = http.post_inbox(&session_id, kind, "cli", &prompt)?;
                 println!("Enqueued [{kind}] -> id={} seq={}", item.id, item.seq);
@@ -463,7 +480,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &http,
                     &session_id,
                     &args.provider,
-                    &args.model,
+                    &eff_model,
                     &prompt,
                     managed.is_some(),
                     args.auto_approve,
@@ -483,7 +500,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                 &SpeculateRequest {
                     session_id: &session_id,
                     provider: &args.provider,
-                    model: &args.model,
+                    model: &eff_model,
                     branches,
                     land_winner,
                     prompt_words: &prompt,
@@ -532,7 +549,7 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                 &url,
                 &session_id,
                 &args.provider,
-                &args.model,
+                &eff_model,
                 args.auto_approve,
             )
         }
@@ -618,12 +635,23 @@ pub fn run_doctor(workspace: &Path) -> String {
         Ok(p) => lines.push(format!("  mosh entrypoint : {}", p.display())),
         Err(_) => lines.push("  mosh entrypoint : MISSING (set MOSH_HOME)".to_string()),
     }
-    let cred_status = if daemon::has_any_api_key() {
-        "configured"
+    let configured_keys = daemon::configured_provider_env_names();
+    let cred_status = if configured_keys.is_empty() {
+        "not set (run `mosh login` or use `--provider ollama`)".to_string()
     } else {
-        "not set (run `mosh login` or export ANTHROPIC_API_KEY)"
+        format!("configured ({})", configured_keys.join(", "))
     };
     lines.push(format!("  API credentials : {cred_status}"));
+    let ollama_addr = SocketAddr::from(([127, 0, 0, 1], 11434));
+    let ollama_up = TcpStream::connect_timeout(&ollama_addr, Duration::from_millis(250)).is_ok();
+    lines.push(format!(
+        "  Local Ollama    : {}",
+        if ollama_up {
+            "running (http://127.0.0.1:11434)"
+        } else {
+            "not listening (optional)"
+        }
+    ));
     let state_exists = workspace.join(".mosh/state.modb").exists();
     lines.push(format!(
         "  .mosh/state.modb: {}",
@@ -631,6 +659,15 @@ pub fn run_doctor(workspace: &Path) -> String {
             "present"
         } else {
             "not initialized yet"
+        }
+    ));
+    let policy_exists = workspace.join(".mosh/policy.json").exists();
+    lines.push(format!(
+        "  .mosh/policy    : {}",
+        if policy_exists {
+            "present (.mosh/policy.json)"
+        } else {
+            "none (default workspace approvals)"
         }
     ));
     lines.join("\n")

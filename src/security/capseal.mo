@@ -10,6 +10,8 @@ empty_vault,
 from_env,
 from_pairs,
 authorize_header,
+is_loopback_url?,
+authorize_header_or_local,
 redact_secrets,
 list_handles
 
@@ -125,6 +127,72 @@ fn authorize_header(vault: Vault, handle: Text, target_url: Text) : Result(Text,
       else
         Ok(sec.raw_value)
       end
+  end
+end
+
+## Returns true ONLY when `url`'s authority is strictly loopback (`127.0.0.1`, `localhost`, or `[::1]`).
+fn is_loopback_url?(url: Text) : Bool
+  examples
+    is_loopback_url?("http://127.0.0.1:11434/v1/chat/completions")
+    is_loopback_url?("http://localhost:8000/v1")
+    is_loopback_url?("http://[::1]:11434/v1")
+    not is_loopback_url?("http://127.0.0.1.evil.com/v1")
+    not is_loopback_url?("http://localhost.attacker.org/v1")
+    not is_loopback_url?("http://127.0.0.1@evil.com/v1")
+    not is_loopback_url?("https://api.openai.com/v1/chat/completions")
+  end
+
+  auth = url_authority(url)
+  if auth.empty? or auth.contains?("@")
+    return false
+  end
+  if auth.starts_with?("[")
+    if auth == "[::1]"
+      return true
+    else if auth.starts_with?("[::1]:")
+      port_part = auth.drop_prefix("[::1]:") or ""
+      return not port_part.empty? and (port_part.to_int is Some(_))
+    else
+      return false
+    end
+  end
+  parts = auth.split(":")
+  if parts.size > 2
+    return false
+  end
+  host = parts.first or ""
+  if host != "127.0.0.1" and host != "localhost"
+    return false
+  end
+  if parts.size == 2
+    port_txt = parts.get(1) or ""
+    return not port_txt.empty? and (port_txt.to_int is Some(_))
+  end
+  true
+end
+
+## Authorizes an API secret when required, or yields `Ok(None)` ONLY for loopback local endpoints.
+fn authorize_header_or_local(vault: Vault, handle: Text, target_url: Text) : Result(
+  Option(Text),
+  SealError
+)
+  clean_handle = handle.trim
+  if clean_handle.empty? or clean_handle == "LOCAL_NO_AUTH"
+    if is_loopback_url?(target_url)
+      return Ok(None)
+    end
+    return Error(
+      UnauthorizedHost(
+        handle: handle,
+        expected_host: "127.0.0.1|localhost|[::1]",
+        actual_host: url_authority(target_url)
+      )
+    )
+  end
+  case authorize_header(vault, handle, target_url)
+    Ok(tok): Ok(Some(tok))
+    Error(MissingSecret(env_name: _)) if is_loopback_url?(target_url): Ok(None)
+    Error(e): Error(e)
   end
 end
 

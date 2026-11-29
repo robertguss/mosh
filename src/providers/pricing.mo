@@ -1,8 +1,9 @@
 ## Exact 128-bit `Decimal` cache-aware provider pricing and usage cost calculator.
 ## Computes uncached input, cache-read, cache-write, output, and total USD with zero float drift.
 module Providers.Pricing
-expose PricePerMillion(..), catalog_price, compute_cost
-use Types{CostBreakdown, ProviderKind, TokenUsage}
+expose PricePerMillion(..), catalog_price, catalog_price_for_spec, compute_cost
+use Security.Capseal
+use Types{CostBreakdown, ModelSpec, ProviderKind, TokenUsage}
 
 ## Per-1M-token prices in USD as exact decimals.
 struct PricePerMillion
@@ -55,12 +56,54 @@ fn catalog_price(provider: ProviderKind, model_id: Text) : PricePerMillion
       cache_read_usd: usd_10k(3100),
       cache_write_usd: usd_10k(12500)
     )
+  else if low.contains?("deepseek") and low.contains?("reasoner")
+    PricePerMillion(
+      input_usd: usd_10k(5500),
+      output_usd: usd_10k(21900),
+      cache_read_usd: usd_10k(1400),
+      cache_write_usd: usd_10k(5500)
+    )
   else if low.contains?("deepseek")
     PricePerMillion(
       input_usd: usd_10k(2700),
       output_usd: usd_10k(11000),
       cache_read_usd: usd_10k(700),
       cache_write_usd: usd_10k(2700)
+    )
+  else if low.contains?("gpt-4.1-mini")
+    PricePerMillion(
+      input_usd: usd_10k(4000),
+      output_usd: usd_10k(16000),
+      cache_read_usd: usd_10k(1000),
+      cache_write_usd: usd_10k(4000)
+    )
+  else if low.contains?("gpt-4.1")
+    PricePerMillion(
+      input_usd: 2.to_decimal,
+      output_usd: 8.to_decimal,
+      cache_read_usd: usd_10k(5000),
+      cache_write_usd: 2.to_decimal
+    )
+  else if low.contains?("gpt-4o-mini")
+    PricePerMillion(
+      input_usd: usd_10k(1500),
+      output_usd: usd_10k(6000),
+      cache_read_usd: usd_10k(750),
+      cache_write_usd: usd_10k(1500)
+    )
+  else if low.contains?("gpt-4o")
+    PricePerMillion(
+      input_usd: usd_10k(25000),
+      output_usd: 10.to_decimal,
+      cache_read_usd: usd_10k(12500),
+      cache_write_usd: usd_10k(25000)
+    )
+  else if low.contains?("o4-mini") or low.starts_with?("o3") or low.contains?("/o3")
+    PricePerMillion(
+      input_usd: usd_10k(11000),
+      output_usd: usd_10k(44000),
+      cache_read_usd: usd_10k(2750),
+      cache_write_usd: usd_10k(11000)
     )
   else
     case provider
@@ -83,6 +126,49 @@ fn catalog_price(provider: ProviderKind, model_id: Text) : PricePerMillion
         cache_write_usd: 2.to_decimal
       )
     end
+  end
+end
+
+## Resolves exact USD rates for `ModelSpec`, returning $0 for loopback/Ollama/local models.
+fn catalog_price_for_spec(spec: ModelSpec) : PricePerMillion
+  examples
+    catalog_price_for_spec(
+      ModelSpec(
+        provider: OpenAiCompatApi,
+        base_url: "http://127.0.0.1:11434",
+        model_id: "qwen2.5-coder:7b",
+        secret_env_name: "LOCAL_NO_AUTH",
+        max_output_tokens: 4096,
+        context_window: 128000
+      )
+    ).input_usd ==
+      0.to_decimal
+    catalog_price_for_spec(
+      ModelSpec(
+        provider: OpenAiCompatApi,
+        base_url: "https://api.openai.com",
+        model_id: "gpt-4o-mini",
+        secret_env_name: "OPENAI_API_KEY",
+        max_output_tokens: 4096,
+        context_window: 128000
+      )
+    ).output_usd ==
+      usd_10k(6000)
+  end
+
+  low_model = spec.model_id.trim.ascii_lowercase
+  if Capseal.is_loopback_url?(spec.base_url) or
+    spec.secret_env_name.trim == "LOCAL_NO_AUTH" or
+    low_model.starts_with?("ollama/") or
+    low_model.starts_with?("local/")
+    PricePerMillion(
+      input_usd: 0.to_decimal,
+      output_usd: 0.to_decimal,
+      cache_read_usd: 0.to_decimal,
+      cache_write_usd: 0.to_decimal
+    )
+  else
+    catalog_price(spec.provider, spec.model_id)
   end
 end
 

@@ -49,6 +49,7 @@ use Json
 use Modb.Ledger
 use Modb.Table
 use Modb.World
+use Providers.Client
 use Providers.Pricing
 use Recon.Crawler
 use Recon.Graph
@@ -72,8 +73,7 @@ use Types{
   TokenUsage,
   TurnEvent,
   approval_status_to_text,
-  empty_usage,
-  provider_from_text
+  empty_usage
 }
 use Uniforms.Lsp
 use Uniforms.Registry
@@ -150,6 +150,24 @@ fn build_vault_from_env(env: Env) : Capseal.Vault
     ))
     Some(_) | None: Unit
   end
+  case env.get("OPENROUTER_API_KEY")
+    Some(v) if not v.trim.empty?: specs = specs.append((
+      "OPENROUTER_API_KEY",
+      "OPENROUTER_API_KEY",
+      "openrouter.ai",
+      v.trim
+    ))
+    Some(_) | None: Unit
+  end
+  case env.get("DEEPSEEK_API_KEY")
+    Some(v) if not v.trim.empty?: specs = specs.append((
+      "DEEPSEEK_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "api.deepseek.com",
+      v.trim
+    ))
+    Some(_) | None: Unit
+  end
   Capseal.from_pairs(specs)
 end
 
@@ -175,22 +193,20 @@ end
 
 fn default_session_config(body: Json) : SessionConfig
   prov_txt = body.text_at("provider") or "anthropic"
-  prov = provider_from_text(prov_txt) or AnthropicApi
-  model_id = body.text_at("model_id") or "claude-sonnet-4-5"
-  base_url = body.text_at("base_url") or (
-    case prov
-      AnthropicApi: "https://api.anthropic.com"
-      GeminiApi: "https://generativelanguage.googleapis.com"
-      OpenAiCompatApi: "https://api.openai.com"
-    end
-  )
-  sec_env = body.text_at("secret_env_name") or (
-    case prov
-      AnthropicApi: "ANTHROPIC_API_KEY"
-      GeminiApi: "GEMINI_API_KEY"
-      OpenAiCompatApi: "OPENAI_API_KEY"
-    end
-  )
+  preset = Client.resolve_provider_preset(prov_txt)
+  prov = preset.0
+  model_id = case body.text_at("model_id")
+    Some(m) if not m.trim.empty?: m.trim
+    Some(_) | None: preset.3
+  end
+  base_url = case body.text_at("base_url")
+    Some(b) if not b.trim.empty?: b.trim
+    Some(_) | None: preset.1
+  end
+  sec_env = case body.text_at("secret_env_name")
+    Some(s) if not s.trim.empty?: s.trim
+    Some(_) | None: preset.2
+  end
   root = ModelSpec(
     provider: prov,
     base_url: base_url,
@@ -263,30 +279,24 @@ fn update_session_config(req: Api.Request, id: Text, files: Files, clock: Clock)
   )
   cur = try cur_opt.or_fail(ApiNotFound(reason: "session '#{id}' not found"))
   old_root = cur.config.root_model
-  next_prov = case doc.text_at("provider")
-    Some(pt) if not pt.trim.empty?: provider_from_text(pt) or old_root.provider
-    Some(_) | None: old_root.provider
+  prov_opt = case doc.text_at("provider")
+    Some(pt) if not pt.trim.empty?: Some(pt.trim)
+    Some(_) | None: None
   end
-  same_prov? = case (old_root.provider, next_prov)
-    (AnthropicApi, AnthropicApi): true
-    (GeminiApi, GeminiApi): true
-    (OpenAiCompatApi, OpenAiCompatApi): true
-    (_, _): false
+  (next_prov, default_base, default_sec) = case prov_opt
+    Some(pt):
+      preset = Client.resolve_provider_preset(pt)
+      (preset.0, preset.1, preset.2)
+    None: (old_root.provider, old_root.base_url, old_root.secret_env_name)
   end
-  default_base = case next_prov
-    AnthropicApi: "https://api.anthropic.com"
-    GeminiApi: "https://generativelanguage.googleapis.com"
-    OpenAiCompatApi: "https://api.openai.com"
+  next_base = case doc.text_at("base_url")
+    Some(b) if not b.trim.empty?: b.trim
+    Some(_) | None: default_base
   end
-  default_sec = case next_prov
-    AnthropicApi: "ANTHROPIC_API_KEY"
-    GeminiApi: "GEMINI_API_KEY"
-    OpenAiCompatApi: "OPENAI_API_KEY"
+  next_sec = case doc.text_at("secret_env_name")
+    Some(s) if not s.trim.empty?: s.trim
+    Some(_) | None: default_sec
   end
-  next_base = doc.text_at("base_url") or (if same_prov?: old_root.base_url else: default_base)
-  next_sec = doc.text_at("secret_env_name") or (
-    if same_prov?: old_root.secret_env_name else: default_sec
-  )
   next_root = ModelSpec(
     provider: next_prov,
     base_url: next_base,
@@ -597,7 +607,7 @@ fn session_cost_breakdown(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
     fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
   )
   sess = try sess_opt.or_fail(ApiNotFound(reason: "session '#{id}' not found"))
-  rate = Pricing.catalog_price(sess.config.root_model.provider, sess.config.root_model.model_id)
+  rate = Pricing.catalog_price_for_spec(sess.config.root_model)
   usage = TokenUsage(
     input_tokens: sess.total_input_tokens,
     output_tokens: sess.total_output_tokens,

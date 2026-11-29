@@ -620,10 +620,7 @@ fn handle_cancel(
     db,
     st.session_id,
     empty_usage(),
-    Pricing.compute_cost(
-      empty_usage(),
-      Pricing.catalog_price(st.config.root_model.provider, st.config.root_model.model_id)
-    ),
+    Pricing.compute_cost(empty_usage(), Pricing.catalog_price_for_spec(st.config.root_model)),
     Idle,
     false,
     now
@@ -1315,7 +1312,7 @@ fn dispatch_single_tool(
 end
 
 fn zero_cost(st: LoopState) : Types.CostBreakdown
-  rate = Pricing.catalog_price(st.config.root_model.provider, st.config.root_model.model_id)
+  rate = Pricing.catalog_price_for_spec(st.config.root_model)
   Pricing.compute_cost(empty_usage(), rate)
 end
 
@@ -1622,7 +1619,7 @@ fn run_step_internal(
   end
 
   spec = Client.choose_model(st.config, sub_task?)
-  rate = Pricing.catalog_price(spec.provider, spec.model_id)
+  rate = Pricing.catalog_price_for_spec(spec)
   schemas = filtered_tool_schemas(st.allowed_tools)
   schemas_txt = schemas_canonical_for(st.allowed_tools)
   verdict = CachePhysics.evaluate_turn_budget(

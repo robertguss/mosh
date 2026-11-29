@@ -21,11 +21,11 @@ pub struct CliArgs {
     #[arg(short = 's', long, default_value = "default")]
     pub session: String,
 
-    /// Model identifier when creating a new session.
-    #[arg(short = 'm', long, default_value = "claude-sonnet-4-5")]
-    pub model: String,
+    /// Model identifier when creating a new session (defaults per `--provider` when omitted).
+    #[arg(short = 'm', long)]
+    pub model: Option<String>,
 
-    /// Provider identifier (`anthropic`, `gemini`, `openai-compat`) for new sessions.
+    /// Provider identifier (`anthropic`, `gemini`, `openai`, `openrouter`, `deepseek`, `ollama`, `vllm`, `local`) for new sessions.
     #[arg(long, default_value = "anthropic")]
     pub provider: String,
 
@@ -44,7 +44,7 @@ pub enum Command {
     /// Save an API key securely into `~/.config/mosh/env` (mode `0600`).
     #[command(alias = "auth")]
     Login {
-        /// Provider key to save (`anthropic`, `gemini`, `openai`).
+        /// Provider key to save (`anthropic`, `gemini`, `openai`, `openrouter`, `deepseek`, or `ollama` for keyless local).
         #[arg(long, default_value = "anthropic")]
         provider: String,
         /// Optional API key passed on CLI (otherwise prompted cleanly from stdin).

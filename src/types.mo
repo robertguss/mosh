@@ -72,9 +72,16 @@ fn provider_from_text(raw: Text) : Option(ProviderKind)
   low = raw.trim.ascii_lowercase
   if low == "anthropic"
     Some(AnthropicApi)
-  else if low == "gemini"
+  else if low == "gemini" or low == "google"
     Some(GeminiApi)
-  else if low == "openai-compat" or low == "openai" or low == "openrouter" or low == "deepseek"
+  else if low == "openai-compat" or
+    low == "openai" or
+    low == "openrouter" or
+    low == "deepseek" or
+    low == "ollama" or
+    low == "local" or
+    low == "vllm" or
+    low == "lmstudio"
     Some(OpenAiCompatApi)
   else
     None

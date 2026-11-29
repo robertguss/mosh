@@ -13,7 +13,13 @@ use serde_json::Value;
 
 use crate::MoshError;
 
-const KEY_VARS: [&str; 3] = ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"];
+const KEY_VARS: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+];
 
 /// Child `mo serve` process scoped to a command invocation; stopped and cleaned up on drop.
 #[derive(Debug)]
@@ -252,13 +258,54 @@ pub fn has_any_api_key() -> bool {
     })
 }
 
-/// Maps a provider short name (`anthropic`, `gemini`, `openai`) to its env var name.
+/// Returns the names (never secret values) of configured provider API keys.
+#[must_use]
+pub fn configured_provider_env_names() -> Vec<&'static str> {
+    let saved = load_saved_env();
+    KEY_VARS
+        .iter()
+        .copied()
+        .filter(|key| {
+            env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
+                || saved.iter().any(|(k, v)| k == key && !v.trim().is_empty())
+        })
+        .collect()
+}
+
+/// Returns `true` if `provider` is a keyless local loopback preset (`ollama`, `local`, `vllm`, `lmstudio`).
+#[must_use]
+pub fn is_local_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "ollama" | "local" | "vllm" | "lmstudio"
+    )
+}
+
+/// Maps a provider short name to its secret environment variable (or `LOCAL_NO_AUTH` for local loopback).
 #[must_use]
 pub fn provider_env_var(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" | "google" => "GEMINI_API_KEY",
-        "openai" | "openai-compat" | "openrouter" | "deepseek" => "OPENAI_API_KEY",
+        "openai" | "openai-compat" => "OPENAI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "ollama" | "local" | "vllm" | "lmstudio" => "LOCAL_NO_AUTH",
         _ => "ANTHROPIC_API_KEY",
+    }
+}
+
+/// Returns the default model ID paired with a given `--provider` name.
+#[must_use]
+pub fn default_model_for_provider(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "google" => "gemini-3.8-flash",
+        "openai" | "openai-compat" => "gpt-4.1",
+        "openrouter" => "anthropic/claude-sonnet-4",
+        "deepseek" => "deepseek-chat",
+        "ollama" | "local" => "qwen2.5-coder:7b",
+        "vllm" => "Qwen/Qwen2.5-Coder-7B-Instruct",
+        "lmstudio" => "local-model",
+        _ => "claude-sonnet-4-5",
     }
 }
 

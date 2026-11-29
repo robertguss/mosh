@@ -1873,13 +1873,42 @@ fn switch_session(client: &DaemonClient, app: &mut AppState, bind: &SessionBind,
     refresh_snapshot(client, app);
 }
 
+fn is_known_provider_prefix(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "gemini"
+            | "google"
+            | "openai"
+            | "openai-compat"
+            | "openrouter"
+            | "deepseek"
+            | "ollama"
+            | "local"
+            | "vllm"
+            | "lmstudio"
+    )
+}
+
 fn parse_model_arg(arg: &str) -> (Option<String>, String) {
     let trimmed = arg.trim();
+    if let Some((left, right)) = trimmed.split_once(char::is_whitespace)
+        && is_known_provider_prefix(left)
+        && !right.trim().is_empty()
+    {
+        return (
+            Some(left.trim().to_ascii_lowercase()),
+            right.trim().to_string(),
+        );
+    }
     if let Some((prov, mid)) = trimmed.split_once('/')
-        && !prov.trim().is_empty()
+        && is_known_provider_prefix(prov)
         && !mid.trim().is_empty()
     {
-        return (Some(prov.trim().to_string()), mid.trim().to_string());
+        return (
+            Some(prov.trim().to_ascii_lowercase()),
+            mid.trim().to_string(),
+        );
     }
     (None, trimmed.to_string())
 }
@@ -2648,7 +2677,7 @@ fn run_event_loop(
                         let arg = rest.trim();
                         if arg.is_empty() {
                             app.status_line = format!(
-                                "Current model: {}/{} (usage: /model <model_id> or /model <provider>/<model_id>)",
+                                "Current model: {}/{} (usage: /model <model_id>, /model <provider> <model_id>, or /model <provider>/<model_id>)",
                                 app.provider_id, app.model_id
                             );
                         } else {

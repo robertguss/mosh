@@ -6,6 +6,7 @@ expose ModelReply(..),
 ProviderError(..),
 to_text,
 choose_model,
+resolve_provider_preset,
 complete_turn,
 complete_turn_streaming,
 complete_turn_cancellable
@@ -48,6 +49,34 @@ fn choose_model(cfg: SessionConfig, sub_task?: Bool) : ModelSpec
     cfg.sub_model
   else
     cfg.root_model
+  end
+end
+
+## Resolves canonical `(ProviderKind, default_base_url, default_secret_env_name, default_model_id)`
+## presets for supported cloud and local providers.
+fn resolve_provider_preset(raw_provider: Text) : (ProviderKind, Text, Text, Text)
+  low = raw_provider.trim.ascii_lowercase
+  if low == "gemini" or low == "google"
+    (GeminiApi, "https://generativelanguage.googleapis.com", "GEMINI_API_KEY", "gemini-3.8-flash")
+  else if low == "openai" or low == "openai-compat"
+    (OpenAiCompatApi, "https://api.openai.com", "OPENAI_API_KEY", "gpt-4.1")
+  else if low == "openrouter"
+    (
+      OpenAiCompatApi,
+      "https://openrouter.ai/api/v1",
+      "OPENROUTER_API_KEY",
+      "anthropic/claude-sonnet-4"
+    )
+  else if low == "deepseek"
+    (OpenAiCompatApi, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-chat")
+  else if low == "ollama" or low == "local"
+    (OpenAiCompatApi, "http://127.0.0.1:11434", "LOCAL_NO_AUTH", "qwen2.5-coder:7b")
+  else if low == "vllm"
+    (OpenAiCompatApi, "http://127.0.0.1:8000", "LOCAL_NO_AUTH", "Qwen/Qwen2.5-Coder-7B-Instruct")
+  else if low == "lmstudio"
+    (OpenAiCompatApi, "http://127.0.0.1:1234", "LOCAL_NO_AUTH", "local-model")
+  else
+    (AnthropicApi, "https://api.anthropic.com", "ANTHROPIC_API_KEY", "claude-sonnet-4-5")
   end
 end
 
@@ -181,7 +210,7 @@ fn complete_turn_cancellable(
     OpenAiCompatApi: OpenaiCompat.endpoint_url(spec)
   end
 
-  secret = try Capseal.authorize_header(vault, spec.secret_env_name, url).map_error(
+  secret_opt = try Capseal.authorize_header_or_local(vault, spec.secret_env_name, url).map_error(
     fn(se) AuthDenied(se) end
   )
 
@@ -197,15 +226,28 @@ fn complete_turn_cancellable(
     )
   end
 
-  base_req = Http.post(url).header("Content-Type", "application/json").header(
+  var base_req = Http.post(url).header("Content-Type", "application/json").header(
     "Accept",
     "text/event-stream"
   ).within(60.seconds).text(body_json)
+  if url.contains?("openrouter.ai")
+    base_req = base_req.header("HTTP-Referer", "https://github.com/robertguss/mosh").header(
+      "X-Title",
+      "mosh"
+    )
+  end
 
-  authed_req = case spec.provider
-    AnthropicApi: base_req.header("x-api-key", secret).header("anthropic-version", "2023-06-01")
-    GeminiApi: base_req.header("x-goog-api-key", secret)
-    OpenAiCompatApi: base_req.header("Authorization", "Bearer #{secret}")
+  authed_req = case (spec.provider, secret_opt)
+    (AnthropicApi, Some(sec)): base_req.header("x-api-key", sec).header(
+      "anthropic-version",
+      "2023-06-01"
+    )
+    (GeminiApi, Some(sec)): base_req.header("x-goog-api-key", sec)
+    (AnthropicApi, None) | (GeminiApi, None): return Error(
+      AuthDenied(Capseal.MissingSecret(env_name: spec.secret_env_name))
+    )
+    (OpenAiCompatApi, Some(sec)): base_req.header("Authorization", "Bearer #{sec}")
+    (OpenAiCompatApi, None): base_req
   end
 
   case Http.open_stream(authed_req, net)
@@ -231,7 +273,7 @@ fn complete_turn_cancellable(
         files_opt,
         cancel_path
       )
-      rate = Pricing.catalog_price(spec.provider, spec.model_id)
+      rate = Pricing.catalog_price_for_spec(spec)
       cost = Pricing.compute_cost(final_acc.usage, rate)
       Ok(
         ModelReply(
