@@ -12,56 +12,98 @@ fn endpoint_url(spec: ModelSpec, stream?: Bool) : Text
   "#{base}/v1beta/models/#{spec.model_id}:#{action}"
 end
 
+fn append_parts(a: List(Json), b: List(Json)) : List(Json)
+  var out = a
+  for item in b
+    out = out.append(item)
+  end
+  out
+end
+
+fn encode_gemini_parts(m: TurnMessage) : List(Json)
+  case m.role
+    System: []
+    User: [Json.Object({"text": Json.String(m.text)})]
+    Assistant:
+      var parts = []
+      if not m.text.empty?
+        parts = parts.append(Json.Object({"text": Json.String(m.text)}))
+      end
+      for tc in m.tool_calls
+        args_val = case Json.parse(tc.arguments_json)
+          Ok(j): j
+          Error(_): Json.Object({})
+        end
+        parts = parts.append(
+          Json.Object({
+            "functionCall": Json.Object({"name": Json.String(tc.name), "args": args_val})
+          })
+        )
+      end
+      if parts.empty?
+        parts = [Json.Object({"text": Json.String("")})]
+      end
+      parts
+    Tool:
+      case m.tool_result
+        Some(tr): [
+          Json.Object({
+            "functionResponse": Json.Object({
+              "name": Json.String(tr.name),
+              "response": Json.Object({"output": Json.String(tr.output)})
+            })
+          })
+        ]
+        None: [Json.Object({"text": Json.String(m.text)})]
+      end
+  end
+end
+
+fn to_gemini_tool_decl(t: Json) : Json
+  tname = t.text_at("name") or "tool"
+  tdesc = t.text_at("description") or ""
+  tparams = case t.get("input_schema")
+    Some(s): s
+    None: t.get("parameters") or
+      Json.Object({"type": Json.String("object"), "properties": Json.Object({})})
+  end
+  Json.Object({"name": Json.String(tname), "description": Json.String(tdesc), "parameters": tparams})
+end
+
 fn build_request_json(
   spec: ModelSpec,
   system_prompt: Text,
   messages: List(TurnMessage),
   tools_schema: List(Json)
 ) : Text
-  var contents = []
+  var wire_turns = []
+  var cur_role = ""
+  var cur_parts = []
   for m in messages
-    case m.role
-      System: Unit
-      User: contents = contents.append(
-        Json.Object({
-          "role": Json.String("user"),
-          "parts": Json.Array([Json.Object({"text": Json.String(m.text)})])
-        })
-      )
-      Assistant:
-        var parts = []
-        if not m.text.empty?
-          parts = parts.append(Json.Object({"text": Json.String(m.text)}))
+    if not (m.role is System)
+      wr = case m.role
+        Assistant: "model"
+        User | Tool | System: "user"
+      end
+      ps = encode_gemini_parts(m)
+      if cur_role == wr
+        cur_parts = append_parts(cur_parts, ps)
+      else
+        if not cur_role.empty?
+          wire_turns = wire_turns.append((cur_role, cur_parts))
         end
-        for tc in m.tool_calls
-          args_val = case Json.parse(tc.arguments_json)
-            Ok(j): j
-            Error(_): Json.Object({})
-          end
-          parts = parts.append(
-            Json.Object({
-              "functionCall": Json.Object({"name": Json.String(tc.name), "args": args_val})
-            })
-          )
-        end
-        contents = contents.append(
-          Json.Object({"role": Json.String("model"), "parts": Json.Array(parts)})
-        )
-      Tool:
-        case m.tool_result
-          Some(tr):
-            resp_part = Json.Object({
-              "functionResponse": Json.Object({
-                "name": Json.String(tr.name),
-                "response": Json.Object({"output": Json.String(tr.output)})
-              })
-            })
-            contents = contents.append(
-              Json.Object({"role": Json.String("user"), "parts": Json.Array([resp_part])})
-            )
-          None: Unit
-        end
+        cur_role = wr
+        cur_parts = ps
+      end
     end
+  end
+  if not cur_role.empty?
+    wire_turns = wire_turns.append((cur_role, cur_parts))
+  end
+
+  var contents = []
+  for wt in wire_turns
+    contents = contents.append(Json.Object({"role": Json.String(wt.0), "parts": Json.Array(wt.1)}))
   end
 
   var root = {
@@ -72,10 +114,8 @@ fn build_request_json(
     "generationConfig": Json.Object({"maxOutputTokens": Json.int(spec.max_output_tokens)})
   }
   if not tools_schema.empty?
-    root = root.set(
-      "tools",
-      Json.Array([Json.Object({"functionDeclarations": Json.Array(tools_schema)})])
-    )
+    decls = tools_schema.map(to_gemini_tool_decl)
+    root = root.set("tools", Json.Array([Json.Object({"functionDeclarations": Json.Array(decls)})]))
   end
   Json.Object(root).to_text
 end

@@ -1,13 +1,15 @@
-## Lean 9-Tool Execution Engine + Progressive Governance Discovery (`AGENTS.md` / `SKILL.md`):
+## Lean 10-Tool Execution Engine + Progressive Governance Discovery (`AGENTS.md` / `SKILL.md`):
 ## Enforces path confinement, Lethal Trifecta taint checks, CapSeal secret redaction,
-## Tier-1 Checkpoints, Verified Memory, Speculative Worlds, Mo-RLM, and automatic `Context.Shaper` offloading.
+## Tier-1 Checkpoints (`replace`/`multi`/`create`/`delete`), LSP queries, Verified Memory,
+## Speculative Worlds, Mo-RLM, pinned external MCP calls, and automatic `Context.Shaper` offloading.
 module Runner.Tools
 expose ToolDispatchOutcome(..),
 tool_schemas_json,
 tool_schemas_canonical_text,
 discover_governance_files,
 execute_tool_call,
-execute_tool_call_with_context
+execute_tool_call_with_context,
+execute_tool_call_v3
 use Command
 use Context.Shaper
 use Json
@@ -18,6 +20,8 @@ use Recon.Graph
 use Recon.Memory
 use Recon.Orient
 use Rlm.Engine
+use Runner.McpClient
+use Runner.McpConfig
 use Runner.SurgicalEdit{SurgicalEditOutcome}
 use Security.Capseal
 use Security.Confinement
@@ -34,6 +38,7 @@ use Types{
   empty_usage,
   memory_kind_to_text
 }
+use Uniforms.Lsp
 use Uniforms.Registry
 use Worlds.Checkpoint
 use Worlds.Projection
@@ -65,17 +70,28 @@ fn make_tool_def(name: Text, desc: Text, props: Map(Text, Json), req: List(Text)
   })
 end
 
-## Stable ordered schema for Mosh's 9 surgical & reasoning tools (hashed by `CachePhysics`).
+## Stable ordered schema for Mosh's 10 surgical, LSP, MCP & reasoning tools (hashed by `CachePhysics`).
 ## Property names strictly obey Anthropic's `^[a-zA-Z0-9_.-]{1,64}$` constraint.
 fn tool_schemas_json() : List(Json)
   str_arr = Json.Object({
     "type": Json.String("array"),
     "items": Json.Object({"type": Json.String("string")})
   })
+  hunk_arr = Json.Object({
+    "type": Json.String("array"),
+    "items": Json.Object({
+      "type": Json.String("object"),
+      "properties": Json.Object({
+        "target": Json.Object({"type": Json.String("string")}),
+        "replacement": Json.Object({"type": Json.String("string")})
+      }),
+      "required": Json.Array([Json.String("target"), Json.String("replacement")])
+    })
+  })
   [
     make_tool_def(
       "orient",
-      "Inspect workspace directory, file outline, PEEK map (mode=peek), reverse-caller impact (mode=impact), or BM25 symbol search (mode=search + query).",
+      "Inspect workspace directory, file outline, PEEK map (mode=peek), reverse-caller impact (mode=impact), BM25 symbol search (mode=search + query), or LSP diagnostics (mode=diagnostics).",
       {
         "path": Json.Object({"type": Json.String("string")}),
         "mode": Json.Object({"type": Json.String("string")}),
@@ -85,24 +101,31 @@ fn tool_schemas_json() : List(Json)
     ),
     make_tool_def(
       "symbol",
-      "Read bounded line slices (1-based start_line..end_line) from a workspace file.",
+      "Read bounded 1-based line slices (mode=read, default) or run live LSP queries (mode=definition|references|hover|diagnostics with 1-based line and 0-based character).",
       {
         "path": Json.Object({"type": Json.String("string")}),
+        "mode": Json.Object({"type": Json.String("string")}),
         "start_line": Json.Object({"type": Json.String("integer")}),
-        "end_line": Json.Object({"type": Json.String("integer")})
+        "end_line": Json.Object({"type": Json.String("integer")}),
+        "line": Json.Object({"type": Json.String("integer")}),
+        "character": Json.Object({"type": Json.String("integer")})
       },
       ["path"]
     ),
     make_tool_def(
       "edit",
-      "Replace an exact target snippet inside a workspace file, capture a Tier-1 undo checkpoint, and report line delta + impact footer.",
+      "Apply atomic workspace edits (mode=replace default, mode=multi with hunks, mode=create with content, mode=delete), capturing Tier-1 checkpoints, Recon updates, diff, and impact footer.",
       {
         "path": Json.Object({"type": Json.String("string")}),
+        "mode": Json.Object({"type": Json.String("string")}),
         "target": Json.Object({"type": Json.String("string")}),
         "replacement": Json.Object({"type": Json.String("string")}),
+        "hunks": hunk_arr,
+        "content": Json.Object({"type": Json.String("string")}),
+        "overwrite": Json.Object({"type": Json.String("boolean")}),
         "verify": Json.Object({"type": Json.String("boolean")})
       },
-      ["path", "target", "replacement"]
+      ["path"]
     ),
     make_tool_def(
       "refactor",
@@ -160,7 +183,7 @@ fn tool_schemas_json() : List(Json)
     ),
     make_tool_def(
       "world",
-      "Manage Speculative Worlds & file leases (`list`, `open`, `land`, `drop`) or restore Tier-1 edit checkpoints (`undo`).",
+      "Manage Speculative Worlds & file leases (`list`, `open`, `diff`, `land`, `drop`) or restore Tier-1 edit checkpoints (`undo`).",
       {
         "action": Json.Object({"type": Json.String("string")}),
         "world_id": Json.Object({"type": Json.String("string")}),
@@ -168,6 +191,18 @@ fn tool_schemas_json() : List(Json)
         "checkpoint_id": Json.Object({"type": Json.String("string")}),
         "reason": Json.Object({"type": Json.String("string")}),
         "force": Json.Object({"type": Json.String("boolean")})
+      },
+      ["action"]
+    ),
+    make_tool_def(
+      "mcp",
+      "List, search, or invoke SHA-256-pinned external MCP servers from .mosh/mcp.json (all tool outputs are redacted and tainted).",
+      {
+        "action": Json.Object({"type": Json.String("string")}),
+        "server_id": Json.Object({"type": Json.String("string")}),
+        "tool_name": Json.Object({"type": Json.String("string")}),
+        "query": Json.Object({"type": Json.String("string")}),
+        "arguments_json": Json.Object({"type": Json.String("string")})
       },
       ["action"]
     )
@@ -664,7 +699,18 @@ fn dispatch_world(
       )
     end
     reason = (args.text_at("reason") or "land #{wid}").trim
-    case Projection.land_speculative_world(db0, cmd, World.catalog(), wid, principal, reason, now)
+    force? = args.bool_at("force") or (args.bool_at("force?") or false)
+    case Projection.land_speculative_world_to_files(
+      db0,
+      files,
+      cmd,
+      World.catalog(),
+      wid,
+      principal,
+      reason,
+      force?,
+      now
+    )
       Error(pe): shape_and_record(
         db0,
         session_id,
@@ -677,20 +723,48 @@ fn dispatch_world(
         vault,
         now
       )
-      Ok(pair):
-        db1 = append_ev(pair.0, session_id, seq0, "world_land", wid, false, now)
-        shape_and_record(
-          db1,
-          session_id,
-          seq0 + 1,
-          call,
-          "landed speculative world #{wid}",
-          false,
-          false,
-          [],
-          vault,
-          now
-        )
+      Ok(triple):
+        db1 = append_ev(triple.0, session_id, seq0, "world_land", wid, false, now)
+        touched = triple.2
+        note = if touched.empty?
+          "landed speculative world #{wid} (no changed files)"
+        else
+          "landed speculative world #{wid} (applied #{touched.size} files: #{touched.join(", ")})"
+        end
+        shape_and_record(db1, session_id, seq0 + 1, call, note, false, false, [], vault, now)
+    end
+  else if action == "diff"
+    wid = (args.text_at("world_id") or "").trim
+    if wid.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "world(action=diff) requires world_id",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    case Projection.diff_speculative_world(db0, files, wid)
+      Error(pe): shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        Projection.to_text(pe),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(dpair):
+        out = if dpair.1.empty?: dpair.0 else: "#{dpair.0}\n#{dpair.1}"
+        shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
     end
   else if action == "drop"
     wid = (args.text_at("world_id") or "").trim
@@ -884,6 +958,106 @@ fn dispatch_orient_search(
   end
 end
 
+fn dispatch_orient_diagnostics(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  rel: Text,
+  files: Files,
+  cmd: Command,
+  mosh_bin: Text,
+  vault: Capseal.Vault,
+  discovered: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  uniforms = Registry.detect_uniforms(files, cmd)
+  u_opt = case Registry.uniform_for_path(uniforms, rel)
+    Some(u): Some(u)
+    None: uniforms.first
+  end
+  case u_opt
+    None: shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      "no uniform/LSP configured for #{rel}",
+      false,
+      false,
+      discovered,
+      vault,
+      now
+    )
+    Some(u):
+      if u.lsp_available? and rel != "."
+        case Lsp.query_lsp_bridge(cmd, mosh_bin, ".", rel, "diagnostics", 0, 0, u)
+          Ok(txt): return shape_and_record(
+            db0,
+            session_id,
+            seq0,
+            call,
+            txt,
+            false,
+            false,
+            discovered,
+            vault,
+            now
+          )
+          Error(_): Unit
+        end
+      end
+      if not u.check_cmd.empty?
+        prog = u.check_cmd.first or ""
+        args = if rel == ".": u.check_cmd.drop(1) else: u.check_cmd.drop(1).append(rel)
+        case Command.run(cmd, prog, args, 30.seconds)
+          Ok(out):
+            ok? = Command.ok?(out)
+            rendered = "uniform check (#{prog} #{args.join(" ")}):\nexit=#{out.status}\n#{out.stdout}\n#{out
+              .stderr}"
+              .trim
+            shape_and_record(
+              db0,
+              session_id,
+              seq0,
+              call,
+              rendered,
+              not ok?,
+              false,
+              discovered,
+              vault,
+              now
+            )
+          Error(ce): shape_and_record(
+            db0,
+            session_id,
+            seq0,
+            call,
+            "diagnostics error: #{ce.to_text}",
+            true,
+            false,
+            discovered,
+            vault,
+            now
+          )
+        end
+      else
+        shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          "LSP not available for #{u.language} (#{u.lsp_program}) and no check command configured",
+          false,
+          false,
+          discovered,
+          vault,
+          now
+        )
+      end
+  end
+end
+
 fn dispatch_orient(
   db0: Db,
   session_id: Text,
@@ -892,6 +1066,7 @@ fn dispatch_orient(
   args: Json,
   files: Files,
   cmd: Command,
+  mosh_bin: Text,
   vault: Capseal.Vault,
   seen_governance: List(Text),
   now: Time
@@ -922,6 +1097,21 @@ fn dispatch_orient(
     )
     Ok(rel):
       discovered = discover_governance_files(files, rel, seen_governance)
+      if mode == "diagnostics"
+        return dispatch_orient_diagnostics(
+          db0,
+          session_id,
+          seq0,
+          call,
+          rel,
+          files,
+          cmd,
+          mosh_bin,
+          vault,
+          discovered,
+          now
+        )
+      end
       if mode == "impact"
         return case Graph.impact_for_file(db0, rel)
           Error(re): shape_and_record(
@@ -994,6 +1184,434 @@ fn dispatch_orient(
   end
 end
 
+fn parse_hunks(args: Json) : Result(List((Text, Text)), Text)
+  case args.list_at("hunks")
+    None: Error("edit(mode=multi) requires a non-empty `hunks` array")
+    Some(items):
+      var out = []
+      for it in items
+        tgt = it.text_at("target") or ""
+        rep = it.text_at("replacement") or ""
+        if tgt.empty?
+          return Error("each hunk in `hunks` requires a non-empty `target`")
+        end
+        out = out.append((tgt, rep))
+      end
+      Ok(out)
+  end
+end
+
+fn dispatch_symbol(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  mosh_bin: Text,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  raw_path = args.text_at("path") or ""
+  mode = (args.text_at("mode") or "read").trim.ascii_lowercase
+  case Confinement.resolve_under_workspace(raw_path)
+    Error(ce): shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      Confinement.to_text(ce),
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+    Ok(rel):
+      discovered = discover_governance_files(files, rel, seen_governance)
+      if mode == "definition" or mode == "references" or mode == "hover" or mode == "diagnostics"
+        line1 = args.int_at("line") or (args.int_at("start_line") or 1)
+        line0 = Int.max(0, line1 - 1)
+        char0 = Int.max(0, args.int_at("character") or 0)
+        uniforms = Registry.detect_uniforms(files, cmd)
+        case Registry.uniform_for_path(uniforms, rel)
+          Some(u) if u.lsp_available?:
+            case Lsp.query_lsp_bridge(cmd, mosh_bin, ".", rel, mode, line0, char0, u)
+              Ok(txt): return shape_and_record(
+                db0,
+                session_id,
+                seq0,
+                call,
+                txt,
+                false,
+                false,
+                discovered,
+                vault,
+                now
+              )
+              Error(_): Unit
+            end
+          Some(_) | None: Unit
+        end
+        if mode == "diagnostics"
+          return dispatch_orient_diagnostics(
+            db0,
+            session_id,
+            seq0,
+            call,
+            rel,
+            files,
+            cmd,
+            mosh_bin,
+            vault,
+            discovered,
+            now
+          )
+        end
+        # Deterministic Recon fallback when LSP server is unavailable or errored.
+        fallback_txt = case Graph.impact_for_file(db0, rel)
+          Ok(rep):
+            syms = case Graph.list_symbols_in_file(db0, rel)
+              Ok(xs): xs.map(fn(s) "#{s.file_path}:#{s.start_line} #{s.signature}" end).take(10)
+              Error(_): []
+            end
+            "Recon fallback for #{mode} on #{rel}:\nSymbols: #{syms.join(" | ")}\nCallers: #{rep
+              .callers.join(", ")}"
+          Error(_): "LSP #{mode} unavailable for #{rel} (no language server detected)"
+        end
+        return shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          fallback_txt,
+          false,
+          false,
+          discovered,
+          vault,
+          now
+        )
+      end
+
+      case files.read_text(rel)
+        Error(fe): shape_and_record(
+          db0,
+          session_id,
+          seq0,
+          call,
+          "read error: #{fe.to_text}",
+          true,
+          false,
+          discovered,
+          vault,
+          now
+        )
+        Ok(content):
+          s_line = args.int_at("start_line") or 1
+          e_line = args.int_at("end_line") or (s_line + 80)
+          sliced = slice_lines(content, s_line, e_line)
+          shape_and_record(
+            db0,
+            session_id,
+            seq0,
+            call,
+            "#{rel} L#{s_line}..L#{e_line}:\n#{sliced}",
+            false,
+            false,
+            discovered,
+            vault,
+            now
+          )
+      end
+  end
+end
+
+fn dispatch_edit(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  raw_path = args.text_at("path") or ""
+  mode = (args.text_at("mode") or "replace").trim.ascii_lowercase
+  verify? = args.bool_at("verify") or (args.bool_at("verify?") or false)
+  case Confinement.resolve_under_workspace(raw_path)
+    Error(ce): shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      Confinement.to_text(ce),
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+    Ok(rel):
+      discovered = discover_governance_files(files, rel, seen_governance)
+      cp_id = "cp_#{session_id}_#{seq0.to_text.pad_left(10)}"
+      outcome = if mode == "create"
+        body = args.text_at("content") or (args.text_at("replacement") or "")
+        overwrite? = args.bool_at("overwrite") or false
+        SurgicalEdit.apply_create_file(
+          db0,
+          session_id,
+          cp_id,
+          files,
+          cmd,
+          rel,
+          body,
+          overwrite?,
+          verify?,
+          now
+        )
+      else if mode == "delete"
+        SurgicalEdit.apply_delete_file(db0, session_id, cp_id, files, rel, now)
+      else if mode == "multi"
+        case parse_hunks(args)
+          Error(msg): SurgicalEdit.SurgicalRejected(db: db0, reason: msg)
+          Ok(hunks): SurgicalEdit.apply_multi_hunk_edit(
+            db0,
+            session_id,
+            cp_id,
+            files,
+            cmd,
+            rel,
+            hunks,
+            verify?,
+            now
+          )
+        end
+      else
+        target = args.text_at("target") or ""
+        repl = args.text_at("replacement") or ""
+        SurgicalEdit.apply_surgical_edit_with_checkpoint(
+          db0,
+          session_id,
+          cp_id,
+          files,
+          cmd,
+          rel,
+          target,
+          repl,
+          verify?,
+          now
+        )
+      end
+      case outcome
+        SurgicalRejected(db: db_err, reason: msg): shape_and_record(
+          db_err,
+          session_id,
+          seq0,
+          call,
+          msg,
+          true,
+          false,
+          discovered,
+          vault,
+          now
+        )
+        SurgicalEdited(db: db_ed, summary_with_footer: footer, verify_passed?: v_ok):
+          db1 = append_ev(db_ed, session_id, seq0, "edit", rel, false, now)
+          shape_and_record(
+            db1,
+            session_id,
+            seq0 + 1,
+            call,
+            footer,
+            not v_ok,
+            false,
+            discovered,
+            vault,
+            now
+          )
+      end
+  end
+end
+
+fn dispatch_mcp(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  args: Json,
+  files: Files,
+  cmd: Command,
+  net_opt: Option(Network),
+  mosh_bin: Text,
+  vault: Capseal.Vault,
+  now: Time
+) : ToolDispatchOutcome
+  action = (args.text_at("action") or "list").trim.ascii_lowercase
+  servers = case McpConfig.load_servers(files)
+    Ok(xs): xs
+    Error(msg): return shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      msg,
+      true,
+      false,
+      [],
+      vault,
+      now
+    )
+  end
+  if action == "search"
+    q = (args.text_at("query") or "").trim
+    case McpClient.mcp_search(db0, q)
+      Error(me): return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        McpClient.to_text(me),
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Ok(hits):
+        out = if hits.empty?
+          "no approved/pinned MCP tools matching '#{q}'"
+        else
+          hits.map(fn(p) "- #{p.0}.#{p.1}" end).join("\n")
+        end
+        return shape_and_record(db0, session_id, seq0, call, out, false, false, [], vault, now)
+    end
+  else if action == "call"
+    sid = (args.text_at("server_id") or "").trim
+    tname = (args.text_at("tool_name") or "").trim
+    raw_args = args.text_at("arguments_json") or "{}"
+    if sid.empty? or tname.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "mcp(action=call) requires server_id and tool_name",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    def = case McpConfig.find_server(servers, sid)
+      Some(d): d
+      None: return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "MCP server '#{sid}' is not declared in #{McpConfig.mcp_config_path}",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    case net_opt
+      None: return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "mcp(action=call) requires network capability",
+        true,
+        false,
+        [],
+        vault,
+        now
+      )
+      Some(net):
+        case McpClient.invoke_configured_tool(db0, def, mosh_bin, tname, raw_args, net, cmd, vault)
+          Error(me):
+            block_msg = McpClient.to_text(me)
+            db1 = append_ev(db0, session_id, seq0, "security_block", block_msg, true, now)
+            return shape_and_record(
+              db1,
+              session_id,
+              seq0 + 1,
+              call,
+              block_msg,
+              true,
+              true,
+              [],
+              vault,
+              now
+            )
+          Ok(res_txt):
+            db1 = append_ev(db0, session_id, seq0, "mcp_call", "#{sid}.#{tname}", true, now)
+            return shape_and_record(
+              db1,
+              session_id,
+              seq0 + 1,
+              call,
+              "[MCP #{sid}.#{tname} | UNTRUSTED_EXTERNAL]\n#{res_txt}",
+              false,
+              true,
+              [],
+              vault,
+              now
+            )
+        end
+    end
+  else
+    if servers.empty?
+      return shape_and_record(
+        db0,
+        session_id,
+        seq0,
+        call,
+        "No external MCP servers configured (create #{McpConfig.mcp_config_path}).",
+        false,
+        false,
+        [],
+        vault,
+        now
+      )
+    end
+    pins = case McpClient.list_server_pins(db0)
+      Ok(ps): ps
+      Error(_): []
+    end
+    var lines = []
+    for def in servers
+      pin_opt = pins.find(fn(p) p.server_id == def.id end)
+      status = case pin_opt
+        Some(p) if p.approved?: "PINNED sha256=#{p.manifest_sha256} tools=#{p.tool_names.join(",")}"
+        Some(_) | None: "UNAPPROVED (approve via /mcp or POST /api/mcp/approve)"
+      end
+      lines = lines.append("- #{def.id} [#{def.transport}] #{status}")
+    end
+    return shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      lines.join("\n"),
+      false,
+      false,
+      [],
+      vault,
+      now
+    )
+  end
+end
+
 fn dispatch_tool_internal(
   db0: Db,
   session_id: Text,
@@ -1004,6 +1622,7 @@ fn dispatch_tool_internal(
   net_opt: Option(Network),
   cfg_opt: Option(SessionConfig),
   spent_rlm_usd: Decimal,
+  mosh_bin: Text,
   vault: Capseal.Vault,
   seen_governance: List(Text),
   now: Time
@@ -1022,119 +1641,27 @@ fn dispatch_tool_internal(
       args,
       files,
       cmd,
+      mosh_bin,
       vault,
       seen_governance,
       now
     )
   else if call.name == "symbol"
-    raw_path = args.text_at("path") or ""
-    case Confinement.resolve_under_workspace(raw_path)
-      Error(ce): return shape_and_record(
-        db0,
-        session_id,
-        seq0,
-        call,
-        Confinement.to_text(ce),
-        true,
-        false,
-        [],
-        vault,
-        now
-      )
-      Ok(rel):
-        discovered = discover_governance_files(files, rel, seen_governance)
-        case files.read_text(rel)
-          Error(fe): return shape_and_record(
-            db0,
-            session_id,
-            seq0,
-            call,
-            "read error: #{fe.to_text}",
-            true,
-            false,
-            discovered,
-            vault,
-            now
-          )
-          Ok(content):
-            s_line = args.int_at("start_line") or 1
-            e_line = args.int_at("end_line") or (s_line + 80)
-            sliced = slice_lines(content, s_line, e_line)
-            return shape_and_record(
-              db0,
-              session_id,
-              seq0,
-              call,
-              "#{rel} L#{s_line}..L#{e_line}:\n#{sliced}",
-              false,
-              false,
-              discovered,
-              vault,
-              now
-            )
-        end
-    end
+    return dispatch_symbol(
+      db0,
+      session_id,
+      seq0,
+      call,
+      args,
+      files,
+      cmd,
+      mosh_bin,
+      vault,
+      seen_governance,
+      now
+    )
   else if call.name == "edit"
-    raw_path = args.text_at("path") or ""
-    target = args.text_at("target") or ""
-    repl = args.text_at("replacement") or ""
-    verify? = args.bool_at("verify") or (args.bool_at("verify?") or false)
-    case Confinement.resolve_under_workspace(raw_path)
-      Error(ce): return shape_and_record(
-        db0,
-        session_id,
-        seq0,
-        call,
-        Confinement.to_text(ce),
-        true,
-        false,
-        [],
-        vault,
-        now
-      )
-      Ok(rel):
-        discovered = discover_governance_files(files, rel, seen_governance)
-        cp_id = "cp_#{session_id}_#{seq0.to_text.pad_left(10)}"
-        case SurgicalEdit.apply_surgical_edit_with_checkpoint(
-          db0,
-          session_id,
-          cp_id,
-          files,
-          cmd,
-          rel,
-          target,
-          repl,
-          verify?,
-          now
-        )
-          SurgicalRejected(db: db_err, reason: msg): return shape_and_record(
-            db_err,
-            session_id,
-            seq0,
-            call,
-            msg,
-            true,
-            false,
-            discovered,
-            vault,
-            now
-          )
-          SurgicalEdited(db: db_ed, summary_with_footer: footer, verify_passed?: v_ok):
-            db1 = append_ev(db_ed, session_id, seq0, "edit", rel, false, now)
-            return shape_and_record(
-              db1,
-              session_id,
-              seq0 + 1,
-              call,
-              footer,
-              not v_ok,
-              false,
-              discovered,
-              vault,
-              now
-            )
-        end
-    end
+    return dispatch_edit(db0, session_id, seq0, call, args, files, cmd, vault, seen_governance, now)
   else if call.name == "refactor"
     paths = json_text_list(args, "paths")
     target = args.text_at("target") or ""
@@ -1183,10 +1710,27 @@ fn dispatch_tool_internal(
                 new_txt = old_txt.replace(target, repl)
                 case files.write_text(rel, new_txt)
                   Ok(_):
+                    cp_id = "cp_#{session_id}_#{seq.to_text.pad_left(10)}"
+                    case Checkpoint.capture_checkpoint(
+                      db,
+                      cp_id,
+                      session_id,
+                      rel,
+                      old_txt,
+                      new_txt,
+                      now
+                    )
+                      Ok(cp_p): db = cp_p.0
+                      Error(_): Unit
+                    end
+                    case Graph.index_file(db, files, cmd, rel, now)
+                      Ok(gp): db = gp.0
+                      Error(_): Unit
+                    end
                     db = append_ev(db, session_id, seq, "edit", rel, false, now)
                     seq += 1
                     summaries = summaries.append(
-                      "#{rel}: #{Shaper.line_diff_summary(old_txt, new_txt)}"
+                      "#{rel} [#{cp_id}]: #{Shaper.line_diff_summary(old_txt, new_txt)}"
                     )
                   Error(fe): return shape_and_record(
                     db,
@@ -1578,6 +2122,20 @@ fn dispatch_tool_internal(
     return dispatch_memory(db0, session_id, seq0, call, args, files, cmd, vault, now)
   else if call.name == "world"
     return dispatch_world(db0, session_id, seq0, call, args, files, cmd, vault, now)
+  else if call.name == "mcp"
+    return dispatch_mcp(
+      db0,
+      session_id,
+      seq0,
+      call,
+      args,
+      files,
+      cmd,
+      net_opt,
+      mosh_bin,
+      vault,
+      now
+    )
   else
     return shape_and_record(
       db0,
@@ -1592,6 +2150,39 @@ fn dispatch_tool_internal(
       now
     )
   end
+end
+
+## Full v0.3.0 context-aware tool dispatcher (supports `mosh _lsp-query` & `_mcp-stdio` bridges).
+fn execute_tool_call_v3(
+  db0: Db,
+  session_id: Text,
+  seq0: Int,
+  call: ToolCall,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  cfg: SessionConfig,
+  spent_rlm_usd: Decimal,
+  mosh_bin: Text,
+  vault: Capseal.Vault,
+  seen_governance: List(Text),
+  now: Time
+) : ToolDispatchOutcome
+  dispatch_tool_internal(
+    db0,
+    session_id,
+    seq0,
+    call,
+    files,
+    cmd,
+    Some(net),
+    Some(cfg),
+    spent_rlm_usd,
+    mosh_bin,
+    vault,
+    seen_governance,
+    now
+  )
 end
 
 ## Full context-aware tool dispatcher (supports Mo-RLM `sub_lm` queries, Tier-1 checkpoints,
@@ -1620,6 +2211,7 @@ fn execute_tool_call_with_context(
     Some(net),
     Some(cfg),
     spent_rlm_usd,
+    "mosh",
     vault,
     seen_governance,
     now
@@ -1648,6 +2240,7 @@ fn execute_tool_call(
     None,
     None,
     0.to_decimal,
+    "mosh",
     vault,
     seen_governance,
     now

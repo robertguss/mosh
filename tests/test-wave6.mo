@@ -296,7 +296,7 @@ end
 
 test "all 9 tools dispatch impact, search, checkpointed edit, undo, memory, and RLM script"
   schemas = Tools.tool_schemas_json()
-  assert schemas.size == 9
+  assert schemas.size == 10
   for s in schemas
     props = case s.path("input_schema.properties")
       Some(Json.Object(m)): m

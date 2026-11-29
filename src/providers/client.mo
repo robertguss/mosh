@@ -7,7 +7,8 @@ ProviderError(..),
 to_text,
 choose_model,
 complete_turn,
-complete_turn_streaming
+complete_turn_streaming,
+complete_turn_cancellable
 use Daemon.SseBus
 use Http
 use Json
@@ -30,6 +31,7 @@ enum ProviderError
   AuthDenied(SealError)
   HttpFailed(reason: Text)
   StreamApiError(reason: Text)
+  StreamCancelled(partial_text: Text)
 end
 
 fn to_text(err: ProviderError) : Text
@@ -37,6 +39,7 @@ fn to_text(err: ProviderError) : Text
     AuthDenied(se): Capseal.to_text(se)
     HttpFailed(reason: r): "provider http failure: #{r}"
     StreamApiError(reason: r): "provider api error: #{r}"
+    StreamCancelled(partial_text: _): "turn cancelled by user"
   end
 end
 
@@ -90,6 +93,13 @@ fn emit_token_chunk(
   )
 end
 
+fn cancel_requested?(files_opt: Option(Files), cancel_path: Option(Text)) : Bool
+  case (files_opt, cancel_path)
+    (Some(fs), Some(p)): fs.exists?(p)
+    (None, _) | (_, None): false
+  end
+end
+
 fn fold_sse_stream(
   stream: Http.Stream,
   provider: ProviderKind,
@@ -97,12 +107,18 @@ fn fold_sse_stream(
   vault: Capseal.Vault,
   bus: SseBus.Publisher,
   session_id: Text,
-  step: Int
+  step: Int,
+  files_opt: Option(Files),
+  cancel_path: Option(Text)
 ) : Result(Anthropic.StreamAcc, ProviderError)
   var cur_stream = stream
   var cur_acc = acc
   var pending = ""
   while true
+    if cancel_requested?(files_opt, cancel_path)
+      emit_token_chunk(bus, vault, session_id, step, pending)
+      return Error(StreamCancelled(partial_text: Capseal.redact_secrets(vault, cur_acc.text_buf)))
+    end
     case Http.next_sse_event(cur_stream)
       Error(he):
         emit_token_chunk(bus, vault, session_id, step, pending)
@@ -141,9 +157,9 @@ fn fold_sse_stream(
   Ok(finalize_acc(cur_acc))
 end
 
-## Sends a streaming SSE turn request gated by `CapSeal.authorize_header`, emits batched live
-## `mosh.token.delta` events over `bus`, and computes exact USD cost.
-fn complete_turn_streaming(
+## Sends a streaming SSE turn request gated by `CapSeal.authorize_header`, checks an optional
+## lock-free cancellation file between SSE events, emits `mosh.token.delta`, and computes cost.
+fn complete_turn_cancellable(
   net: Network,
   vault: Capseal.Vault,
   spec: ModelSpec,
@@ -152,8 +168,13 @@ fn complete_turn_streaming(
   tools_schema: List(Json),
   bus: SseBus.Publisher,
   session_id: Text,
-  step: Int
+  step: Int,
+  files_opt: Option(Files),
+  cancel_path: Option(Text)
 ) : Result(ModelReply, ProviderError)
+  if cancel_requested?(files_opt, cancel_path)
+    return Error(StreamCancelled(partial_text: ""))
+  end
   url = case spec.provider
     AnthropicApi: Anthropic.endpoint_url(spec)
     GeminiApi: Gemini.endpoint_url(spec, true)
@@ -206,7 +227,9 @@ fn complete_turn_streaming(
         vault,
         bus,
         session_id,
-        step
+        step,
+        files_opt,
+        cancel_path
       )
       rate = Pricing.catalog_price(spec.provider, spec.model_id)
       cost = Pricing.compute_cost(final_acc.usage, rate)
@@ -220,6 +243,34 @@ fn complete_turn_streaming(
         )
       )
   end
+end
+
+## Sends a streaming SSE turn request gated by `CapSeal.authorize_header`, emits batched live
+## `mosh.token.delta` events over `bus`, and computes exact USD cost.
+fn complete_turn_streaming(
+  net: Network,
+  vault: Capseal.Vault,
+  spec: ModelSpec,
+  system_prompt: Text,
+  messages: List(TurnMessage),
+  tools_schema: List(Json),
+  bus: SseBus.Publisher,
+  session_id: Text,
+  step: Int
+) : Result(ModelReply, ProviderError)
+  complete_turn_cancellable(
+    net,
+    vault,
+    spec,
+    system_prompt,
+    messages,
+    tools_schema,
+    bus,
+    session_id,
+    step,
+    None,
+    None
+  )
 end
 
 ## Sends a streaming SSE turn request gated by `CapSeal.authorize_header` and computes exact USD cost.

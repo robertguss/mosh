@@ -172,6 +172,44 @@ echo "$CFG_OUT" | grep -q 'gemini-2.5-flash'
 CPS_OUT="$(curl -fsS "$URL/api/sessions/e2e/checkpoints")"
 echo "$CPS_OUT" | grep -q '"checkpoints"'
 
+GIT_ST_OUT="$(curl -fsS "$URL/api/git/status")"
+echo "GIT STATUS: $GIT_ST_OUT"
+echo "$GIT_ST_OUT" | grep -q '"ok"'
+
+COMP_OUT="$(curl -fsS "$URL/api/complete?q=main")"
+echo "$COMP_OUT" | grep -q '"files"'
+echo "$COMP_OUT" | grep -q '"symbols"'
+
+COST_OUT="$(curl -fsS "$URL/api/sessions/e2e/cost")"
+echo "$COST_OUT" | grep -q '"total_usd"'
+echo "$COST_OUT" | grep -q '"estimated_cache_savings_usd"'
+
+APPR_OUT="$(curl -fsS "$URL/api/sessions/e2e/approvals")"
+echo "$APPR_OUT" | grep -q '"pending_count":0'
+
+CANCEL_OUT="$(curl -fsS -X POST "$URL/api/sessions/e2e/cancel" -H 'Content-Type: application/json' -d '{}')"
+echo "$CANCEL_OUT" | grep -q '"cancelling":true'
+
+FOLD_OUT="$(curl -fsS -X POST "$URL/api/sessions/e2e/fold" -H 'Content-Type: application/json' -d '{}')"
+echo "$FOLD_OUT" | grep -q '"folded"'
+
+MCPS_OUT="$(curl -fsS "$URL/api/mcp/servers")"
+echo "$MCPS_OUT" | grep -q '"servers"'
+
+SPEC_OUT="$(curl -fsS -X POST "$URL/api/sessions/e2e/speculate" \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"smoke test speculation","labels":["b1","b2"]}')"
+echo "$SPEC_OUT" | grep -q '"branches"'
+
+SPECS_LIST="$(curl -fsS "$URL/api/sessions/e2e/speculations")"
+echo "$SPECS_LIST" | grep -q 'spec_e2e_1'
+
+WDIFF_OUT="$(curl -fsS "$URL/api/worlds/spec_e2e_1_1_b1/diff")"
+echo "$WDIFF_OUT" | grep -q '"summary"'
+
+WORLDS_LIST="$(curl -fsS "$URL/api/worlds")"
+echo "$WORLDS_LIST" | grep -q 'spec_e2e_1_1_b1'
+
 set +e
 curl -sS --max-time 1 -D "$TMPDIR/sse.hdr" -o "$TMPDIR/sse.body" "$URL/api/sessions/e2e/stream"
 set -e

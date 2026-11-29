@@ -35,6 +35,12 @@ WorldWorkspaceRec(..),
 ExtensionRec(..),
 RlmSubQueryRec(..),
 SessionMessageRec(..),
+ApprovalStatus(..),
+PendingApprovalRec(..),
+ApprovalGrantRec(..),
+FoldCursorRec(..),
+SpeculationBranchRec(..),
+SpeculationRec(..),
 provider_to_text,
 provider_from_text,
 trust_level_rank,
@@ -42,6 +48,7 @@ trust_level_max,
 role_to_text,
 coverage_to_text,
 memory_kind_to_text,
+approval_status_to_text,
 empty_usage,
 add_usage
 
@@ -303,6 +310,8 @@ enum AgentStepOutcome
   StoppedBudget(spent_usd: Decimal, limit_usd: Decimal)
   BlockedSecurity(reason: Text)
   PausedDiscovery(new_files: List(Text))
+  PausedApproval(approval_id: Text, tool_name: Text, risk_reason: Text)
+  Cancelled(partial_reply: Text)
   FailedStep(reason: Text)
 end
 
@@ -478,4 +487,80 @@ struct SessionMessageRec
   seq: Int
   msg: TurnMessage
   created_at: Time
+end
+
+## Approval decision status for interactive tool confirmation gates (`WaitingApproval`).
+enum ApprovalStatus
+  ApprovalPending
+  ApprovalAllowedOnce
+  ApprovalAllowedSession
+  ApprovalDenied
+end
+
+fn approval_status_to_text(s: ApprovalStatus) : Text
+  case s
+    ApprovalPending: "pending"
+    ApprovalAllowedOnce: "allowed_once"
+    ApprovalAllowedSession: "allowed_session"
+    ApprovalDenied: "denied"
+  end
+end
+
+## Persisted pending or decided tool confirmation request for pause-and-resume turn control.
+struct PendingApprovalRec
+  id: Text
+  session_id: Text
+  call_id: Text
+  tool_name: Text
+  args_json: Text
+  risk_level: Text
+  risk_reason: Text
+  remaining_calls_json: Text
+  status: ApprovalStatus
+  created_at: Time
+  decided_at: Option(Time)
+end
+
+## Session-scoped standing approval grant (e.g., `"shell"`, `"mcp:github"`).
+struct ApprovalGrantRec
+  key: Text
+  session_id: Text
+  scope: Text
+  granted_by: Text
+  created_at: Time
+end
+
+## Durable cursor recording the active 0-LLM `Context.Folio` message & event watermark.
+struct FoldCursorRec
+  session_id: Text
+  folded_up_to_msg_seq: Int
+  folded_up_to_event_seq: Int
+  folio_id: Text
+  rendered_summary: Text
+  preserved_untrusted_warning?: Bool
+  updated_at: Time
+end
+
+## Status & diff/verification summary for one parallel speculative branch workspace.
+struct SpeculationBranchRec
+  world_id: Text
+  label: Text
+  prompt_hint: Text
+  status: Text
+  verify_passed?: Bool
+  diff_summary: Text
+  spent_usd: Decimal
+  updated_at: Time
+end
+
+## Coordinated multi-branch `/speculate` experiment tracked per session in `mosh_speculations`.
+struct SpeculationRec
+  id: Text
+  session_id: Text
+  prompt: Text
+  branches: List(SpeculationBranchRec)
+  winner_world_id: Option(Text)
+  status: Text
+  created_at: Time
+  updated_at: Time
 end

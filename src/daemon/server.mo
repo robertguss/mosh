@@ -1,38 +1,61 @@
-## Local-First Mosh HTTP/SSE API Handlers (`mo serve`):
-## Strictly enforces `ReadFiles`-only isolation on every `GET` endpoint and routes state
-## mutations through ACID `Modb.Ledger` + `Runner.Inbox` + `Api.with_sse_publish_json`.
+## Local-First Mosh HTTP/SSE API Handlers (`mo serve`, `v0.3.0`):
+## Enforces `ReadFiles`-only isolation on `GET` endpoints and routes mutations
+## through ACID `Modb.Ledger`, `Runner.Inbox`, `Security.Approvals`, `Runner.Loop`,
+## `Runner.McpClient`, `Worlds.Projection`, and `Worlds.Speculate`.
 module Daemon.Server
 expose DaemonError(..),
 to_text,
 parse_req_json,
+build_vault_from_env,
 health,
 list_sessions,
 create_session,
 update_session_config,
 list_session_checkpoints,
+checkpoint_diff,
 undo_session_checkpoint,
+cancel_session_turn,
+list_session_approvals,
+fold_session_folio,
+session_cost_breakdown,
 session_events,
 session_messages,
 session_stream,
 post_inbox,
 orient,
 run_index,
+git_status,
+git_diff,
+complete_symbols_and_files,
+list_mcp_servers,
+approve_mcp_server,
+create_speculation,
+list_speculations,
 list_worlds,
+world_diff,
 land_world,
 drop_world,
 approve_extension,
 publish_internal_sse
 use Api
 use Command
+use Context.Shaper
+use Crypto
 use Extensions.Host
 use Json
 use Modb.Ledger
 use Modb.Table
 use Modb.World
+use Providers.Pricing
 use Recon.Crawler
 use Recon.Graph
 use Recon.Orient
 use Runner.Inbox
+use Runner.Loop
+use Runner.McpClient
+use Runner.McpConfig
+use Security.Approvals
+use Security.Capseal
 use Store.Schema
 use Store.Sessions
 use Types{
@@ -40,13 +63,16 @@ use Types{
   ModelSpec,
   ProviderKind,
   SessionConfig,
+  TokenUsage,
   TurnEvent,
+  approval_status_to_text,
   empty_usage,
   provider_from_text
 }
 use Uniforms.Registry
 use Worlds.Checkpoint{CheckpointError}
-use Worlds.Projection
+use Worlds.Projection{ProjectionError}
+use Worlds.Speculate{SpecError}
 
 enum DaemonError
   ApiBadRequest(reason: Text)
@@ -71,7 +97,7 @@ fn empty_list_json(key: Text) : Json
 end
 
 fn open_db_ro(rf: ReadFiles) : Result(Ledger.Db, DaemonError)
-  case Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema())
+  case Schema.open_state_ro(rf, Schema.state_file_path)
     Ok(db): Ok(db)
     Error(le): Error(ApiStorageFailed(reason: Ledger.to_text(le)))
   end
@@ -86,6 +112,38 @@ fn parse_req_json(req: Api.Request) : Result(Json, DaemonError)
     Ok(j): Ok(j)
     Error(je): Error(ApiBadRequest(reason: "invalid JSON body: #{je.to_text}"))
   end
+end
+
+fn build_vault_from_env(env: Env) : Capseal.Vault
+  var specs = []
+  case env.get("ANTHROPIC_API_KEY")
+    Some(v) if not v.trim.empty?: specs = specs.append((
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "api.anthropic.com",
+      v.trim
+    ))
+    Some(_) | None: Unit
+  end
+  case env.get("GEMINI_API_KEY")
+    Some(v) if not v.trim.empty?: specs = specs.append((
+      "GEMINI_API_KEY",
+      "GEMINI_API_KEY",
+      "generativelanguage.googleapis.com",
+      v.trim
+    ))
+    Some(_) | None: Unit
+  end
+  case env.get("OPENAI_API_KEY")
+    Some(v) if not v.trim.empty?: specs = specs.append((
+      "OPENAI_API_KEY",
+      "OPENAI_API_KEY",
+      "api.openai.com",
+      v.trim
+    ))
+    Some(_) | None: Unit
+  end
+  Capseal.from_pairs(specs)
 end
 
 fn health(_req: Api.Request) : Api.Response
@@ -284,6 +342,58 @@ fn list_session_checkpoints(_req: Api.Request, id: Text, rf: ReadFiles) : Result
   )
 end
 
+## `ReadFiles`-only GET `/api/sessions/:id/checkpoints/:cp_id/diff`
+fn checkpoint_diff(_req: Api.Request, id: Text, cp_id: Text, rf: ReadFiles) : Result(
+  Api.Response,
+  DaemonError
+)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+
+  cp = if cp_id == "latest"
+    cps = try Checkpoint.list_session_checkpoints(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Checkpoint.to_text(e)) end
+    )
+    try cps.last.or_fail(ApiNotFound(reason: "no checkpoints recorded for session '#{id}'"))
+  else
+    cp_opt = try Checkpoint.get_checkpoint(db, cp_id).map_error(
+      fn(e) ApiStorageFailed(reason: Checkpoint.to_text(e)) end
+    )
+    try cp_opt.or_fail(ApiNotFound(reason: "checkpoint '#{cp_id}' not found"))
+  end
+
+  (cur_txt, cur_sha) = if rf.exists?(cp.file_path)
+    txt = case rf.read_text(cp.file_path)
+      Ok(s): s
+      Error(fe): return Error(ApiStorageFailed(reason: fe.to_text))
+    end
+    (txt, Crypto.sha256(txt.bytes).to_hex)
+  else
+    ("", Checkpoint.absent_sentinel)
+  end
+  clean? = cur_sha == cp.after_sha256
+  diff = Shaper.compact_unified_diff(cp.file_path, cp.before_content, cur_txt, 160)
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "session_id": Json.String(id),
+        "checkpoint_id": Json.String(cp.id),
+        "file_path": Json.String(cp.file_path),
+        "clean": Json.Boolean(clean?),
+        "diff": Json.String(diff)
+      })
+    )
+  )
+end
+
 ## POST `/api/sessions/:id/undo` — restores explicit or latest Tier-1 checkpoint for session.
 fn undo_session_checkpoint(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
   Api.Response,
@@ -362,14 +472,180 @@ fn undo_session_checkpoint(req: Api.Request, id: Text, files: Files, clock: Cloc
   Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.checkpoint.undone", payload))
 end
 
+## POST `/api/sessions/:id/cancel` — writes lock-free runtime cancellation flag checked mid-stream.
+fn cancel_session_turn(_req: Api.Request, id: Text, files: Files) : Result(
+  Api.Response,
+  DaemonError
+)
+  case Schema.set_cancel_flag(files, id)
+    Error(fe): return Error(ApiStorageFailed(reason: fe.to_text))
+    Ok(_): Unit
+  end
+  payload = Json.Object({"session_id": Json.String(id), "cancelling": Json.Boolean(true)})
+  res = Api.json_response(200, payload)
+  Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.turn.cancelling", payload))
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/approvals`
+fn list_session_approvals(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
+  Api.Response,
+  DaemonError
+)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  items = try Approvals.list_session_approvals(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Approvals.to_text(e)) end
+  )
+  var arr = []
+  var pending_count = 0
+  for a in items
+    if a.status is Types.ApprovalPending
+      pending_count += 1
+    end
+    arr = arr.append(
+      Json.Object({
+        "id": Json.String(a.id),
+        "session_id": Json.String(a.session_id),
+        "call_id": Json.String(a.call_id),
+        "tool_name": Json.String(a.tool_name),
+        "args_json": Json.String(a.args_json),
+        "risk_level": Json.String(a.risk_level),
+        "risk_reason": Json.String(a.risk_reason),
+        "status": Json.String(approval_status_to_text(a.status)),
+        "created_at": Json.String(a.created_at.to_text)
+      })
+    )
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "session_id": Json.String(id),
+        "pending_count": Json.int(pending_count),
+        "approvals": Json.Array(arr)
+      })
+    )
+  )
+end
+
+## POST `/api/sessions/:id/fold` — forces deterministic 0-LLM `Context.Folio` folding (`/compact`).
+fn fold_session_folio(req: Api.Request, id: Text, files: Files, cmd: Command, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = case parse_req_json(req)
+    Ok(j): j
+    Error(_): Json.Object({})
+  end
+  keep = doc.int_at("keep_tail_turns") or 1
+  now = clock.now
+  db0 = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  default_sys = Loop.build_session_system_prompt(db0, files, cmd)
+  st0 = try Loop.rehydrate_state(db0, id, default_sys).map_error(fn(e) ApiNotFound(reason: e) end)
+  (_db1, st1, fc_opt) = Loop.force_fold_folio(db0, st0, keep, now)
+  case fc_opt
+    None: Ok(
+      Api.json_response(
+        200,
+        Json.Object({
+          "session_id": Json.String(id),
+          "folded": Json.Boolean(false),
+          "message": Json.String("not enough older turns to fold cleanly")
+        })
+      )
+    )
+    Some(fc):
+      payload = Json.Object({
+        "session_id": Json.String(id),
+        "folded": Json.Boolean(true),
+        "folio_id": Json.String(fc.folio_id),
+        "msg_seq": Json.int(fc.folded_up_to_msg_seq),
+        "preserved_taint": Json.Boolean(fc.preserved_untrusted_warning?),
+        "active_messages": Json.int(st1.messages.size)
+      })
+      res = Api.json_response(200, payload)
+      Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.folio.folded", payload))
+  end
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/cost` — exact 128-bit `Decimal` usage & cache savings.
+fn session_cost_breakdown(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
+  Api.Response,
+  DaemonError
+)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  sess_opt = try Sessions.get_session(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+  )
+  sess = try sess_opt.or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  rate = Pricing.catalog_price(sess.config.root_model.provider, sess.config.root_model.model_id)
+  usage = TokenUsage(
+    input_tokens: sess.total_input_tokens,
+    output_tokens: sess.total_output_tokens,
+    cache_read_tokens: sess.total_cache_read_tokens,
+    cache_write_tokens: sess.total_cache_write_tokens
+  )
+  bd = Pricing.compute_cost(usage, rate)
+  million = 1000000.to_decimal
+  diff_per_m = Decimal.max(0.to_decimal, rate.input_usd - rate.cache_read_usd)
+  est_savings = (usage.cache_read_tokens.to_decimal * diff_per_m) / million
+
+  var rlm_spent = 0.to_decimal
+  case Table.scan(Ledger.store(db), Schema.rlm_queries_table(), None, None, 0)
+    Ok(rows):
+      for pair in rows
+        if pair.1.parent_session_id == id
+          rlm_spent += pair.1.cost_usd
+        end
+      end
+    Error(_): Unit
+  end
+  folios = case Sessions.list_folios(db, id)
+    Ok(fs): fs
+    Error(_): []
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "session_id": Json.String(id),
+        "model_id": Json.String(sess.config.root_model.model_id),
+        "input_tokens": Json.int(usage.input_tokens),
+        "output_tokens": Json.int(usage.output_tokens),
+        "cache_read_tokens": Json.int(usage.cache_read_tokens),
+        "cache_write_tokens": Json.int(usage.cache_write_tokens),
+        "cache_hit_ratio_pct": Json.String(bd.cache_hit_ratio_pct.to_text),
+        "input_usd": Json.String(bd.input_usd.to_text),
+        "output_usd": Json.String(bd.output_usd.to_text),
+        "cache_read_usd": Json.String(bd.cache_read_usd.to_text),
+        "cache_write_usd": Json.String(bd.cache_write_usd.to_text),
+        "total_usd": Json.String((sess.total_cost_usd + rlm_spent).to_text),
+        "rlm_cost_usd": Json.String(rlm_spent.to_text),
+        "estimated_cache_savings_usd": Json.String(est_savings.to_text),
+        "folded_spans_count": Json.int(folios.size)
+      })
+    )
+  )
+end
+
 ## `ReadFiles`-only GET `/api/sessions/:id/events`
 fn session_events(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
   if not rf.exists?(Schema.state_file_path)
     return Error(ApiNotFound(reason: "no state store initialized yet"))
   end
-  db = try Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema()).map_error(
-    fn(e) ApiStorageFailed(reason: e.to_text) end
-  )
+  db = try open_db_ro(rf)
   _sess = try (
     try Sessions.get_session(db, id).map_error(
       fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
@@ -413,7 +689,7 @@ fn session_messages(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Res
   )
 end
 
-## `ReadFiles`-only GET `/api/sessions/:id/stream` supporting `Last-Event-ID` catchup replay + SSE subscription.
+## `ReadFiles`-only GET `/api/sessions/:id/stream` supporting `Last-Event-ID` catchup replay + SSE.
 fn session_stream(req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
   last_raw = case Api.header(req, "Last-Event-ID")
     Some(v): Some(v)
@@ -426,9 +702,7 @@ fn session_stream(req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Respon
 
   var catchup = []
   if rf.exists?(Schema.state_file_path)
-    db = try Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema()).map_error(
-      fn(e) ApiStorageFailed(reason: e.to_text) end
-    )
+    db = try open_db_ro(rf)
     events = try Sessions.list_turn_events(db, id).map_error(
       fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
     )
@@ -455,7 +729,7 @@ fn session_stream(req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Respon
   Ok(Api.sse_stream_with(["session:#{id}", "sessions"], last_id_opt, Some(2000), catchup))
 end
 
-## POST `/api/sessions/:id/inbox` — enqueues prioritized `Steer` or `Queue` message and publishes SSE delta.
+## POST `/api/sessions/:id/inbox` — advisory-locked concurrent enqueue for `Steer` or `Queue`.
 fn post_inbox(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
   Api.Response,
   DaemonError
@@ -485,8 +759,8 @@ fn post_inbox(req: Api.Request, id: Text, files: Files, clock: Clock) : Result(
     fn(e) ApiStorageFailed(reason: Inbox.to_text(e)) end
   )
   seq = doc.int_at("seq") or (existing.size + 1)
-  item_id = (doc.text_at("id") or "inb_#{id}_#{seq}").trim
-  (_db1, item) = try Inbox.enqueue(db, item_id, id, kind, sender, body, seq, now).map_error(
+  item_id = (doc.text_at("id") or "inb_#{id}_#{seq}_#{now.to_text}").trim
+  item = try Inbox.enqueue_locked(files, item_id, id, kind, sender, body, seq, now).map_error(
     fn(e) ApiStorageFailed(reason: Inbox.to_text(e)) end
   )
   res = Api.json_response(201, item.to_json)
@@ -497,9 +771,7 @@ end
 fn orient(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
   uniforms = Registry.detect_uniforms_ro(rf, true)
   peek = if rf.exists?(Schema.state_file_path)
-    db = try Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema()).map_error(
-      fn(e) ApiStorageFailed(reason: e.to_text) end
-    )
+    db = try open_db_ro(rf)
     Orient.build_peek_map(db, uniforms, 25)
   else
     "[PEEK ORIENTATION MAP]\nUniforms: #{uniforms.size}\nIndexed files: 0 (store uninitialized)"
@@ -517,11 +789,7 @@ fn run_index(req: Api.Request, files: Files, cmd: Command, clock: Clock) : Resul
     Error(_): Json.Object({})
   end
   raw_max = doc.int_at("max_files") or 500
-  max_files = if raw_max <= 0
-    500
-  else
-    raw_max
-  end
+  max_files = if raw_max <= 0: 500 else: raw_max
   now = clock.now
   db0 = try Schema.open_state(files, Schema.state_file_path, now).map_error(
     fn(e) ApiStorageFailed(reason: e.to_text) end
@@ -541,14 +809,277 @@ fn run_index(req: Api.Request, files: Files, cmd: Command, clock: Clock) : Resul
   Ok(Api.with_sse_publish_json(res, "sessions", "mosh.recon.indexed", report_json))
 end
 
+## GET `/api/git/status` — runs `git status --short --branch` safely inside workspace.
+fn git_status(_req: Api.Request, cmd: Command) : Result(Api.Response, DaemonError)
+  case Command.run(cmd, "git", ["status", "--short", "--branch"], 5.seconds)
+    Error(ce): Ok(
+      Api.json_response(
+        200,
+        Json.Object({"ok": Json.Boolean(false), "output": Json.String(ce.to_text)})
+      )
+    )
+    Ok(out):
+      txt = if out.stdout.trim.empty?: out.stderr.trim else: out.stdout.trim
+      Ok(
+        Api.json_response(
+          200,
+          Json.Object({"ok": Json.Boolean(Command.ok?(out)), "output": Json.String(txt)})
+        )
+      )
+  end
+end
+
+## GET `/api/git/diff?staged=true|false`
+fn git_diff(req: Api.Request, cmd: Command) : Result(Api.Response, DaemonError)
+  st_raw = (Api.query_param(req, "staged") or "false").trim.ascii_lowercase
+  staged? = st_raw == "true" or st_raw == "1"
+  args = if staged?: ["diff", "--cached"] else: ["diff"]
+  case Command.run(cmd, "git", args, 8.seconds)
+    Error(ce): Ok(
+      Api.json_response(
+        200,
+        Json.Object({"staged": Json.Boolean(staged?), "diff": Json.String(ce.to_text)})
+      )
+    )
+    Ok(out):
+      txt = if out.stdout.trim.empty?: out.stderr.trim else: out.stdout
+      Ok(
+        Api.json_response(
+          200,
+          Json.Object({"staged": Json.Boolean(staged?), "diff": Json.String(txt)})
+        )
+      )
+  end
+end
+
+## `ReadFiles`-only GET `/api/complete?q=...` — fuzzy `@file` & `@symbol` completion from Recon.
+fn complete_symbols_and_files(req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  q = (Api.query_param(req, "q") or "").trim
+  q_low = q.ascii_lowercase
+  if not rf.exists?(Schema.state_file_path)
+    return Ok(
+      Api.json_response(
+        200,
+        Json.Object({"query": Json.String(q), "files": Json.Array([]), "symbols": Json.Array([])})
+      )
+    )
+  end
+  db = try open_db_ro(rf)
+  all_files = case Graph.list_files(db)
+    Ok(fs): fs
+    Error(_): []
+  end
+  var f_arr = []
+  for f in all_files
+    if q_low.empty? or f.path.ascii_lowercase.contains?(q_low)
+      f_arr = f_arr.append(Json.String(f.path))
+      if f_arr.size >= 15
+        break
+      end
+    end
+  end
+
+  var s_arr = []
+  if not q.empty?
+    case Graph.search_symbols(db, q, 15)
+      Ok(hits):
+        for h in hits
+          case Table.get(Ledger.store(db), Schema.code_symbols_table(), h.doc_id)
+            Ok(Some(sym)): s_arr = s_arr.append(
+              Json.Object({
+                "name": Json.String(sym.name),
+                "file": Json.String(sym.file_path),
+                "line": Json.int(sym.start_line),
+                "kind": Json.String(sym.kind)
+              })
+            )
+            Ok(None) | Error(_): Unit
+          end
+        end
+      Error(_): Unit
+    end
+  else
+    case Table.scan(Ledger.store(db), Schema.code_symbols_table(), None, None, 15)
+      Ok(rows):
+        for pair in rows
+          sym = pair.1
+          s_arr = s_arr.append(
+            Json.Object({
+              "name": Json.String(sym.name),
+              "file": Json.String(sym.file_path),
+              "line": Json.int(sym.start_line),
+              "kind": Json.String(sym.kind)
+            })
+          )
+        end
+      Error(_): Unit
+    end
+  end
+
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "query": Json.String(q),
+        "files": Json.Array(f_arr),
+        "symbols": Json.Array(s_arr)
+      })
+    )
+  )
+end
+
+## `ReadFiles`-only GET `/api/mcp/servers` — lists `.mosh/mcp.json` servers with SHA-256 pin status.
+fn list_mcp_servers(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  defs = case McpConfig.load_servers_ro(rf)
+    Ok(xs): xs
+    Error(msg): return Error(ApiBadRequest(reason: msg))
+  end
+  pins = if rf.exists?(Schema.state_file_path)
+    db = try open_db_ro(rf)
+    case McpClient.list_server_pins(db)
+      Ok(ps): ps
+      Error(_): []
+    end
+  else
+    []
+  end
+  var arr = []
+  for def in defs
+    pin_opt = pins.find(fn(p) p.server_id == def.id end)
+    (approved?, sha, tools_arr) = case pin_opt
+      Some(p): (p.approved?, p.manifest_sha256, p.tool_names.map(fn(t) Json.String(t) end))
+      None: (false, "", [])
+    end
+    arr = arr.append(
+      Json.Object({
+        "id": Json.String(def.id),
+        "transport": Json.String(def.transport),
+        "approved": Json.Boolean(approved?),
+        "manifest_sha256": Json.String(sha),
+        "tool_names": Json.Array(tools_arr)
+      })
+    )
+  end
+  Ok(Api.json_response(200, Json.Object({"servers": Json.Array(arr)})))
+end
+
+## POST `/api/mcp/approve` — fetches live manifest, computes SHA-256, and saves `McpServerPin`.
+fn approve_mcp_server(
+  req: Api.Request,
+  files: Files,
+  net: Network,
+  cmd: Command,
+  env: Env,
+  clock: Clock
+) : Result(Api.Response, DaemonError)
+  doc = try parse_req_json(req)
+  sid = (doc.text_at("server_id") or "").trim
+  if sid.empty?
+    return Error(ApiBadRequest(reason: "server_id is required"))
+  end
+  approver = (doc.text_at("principal") or "owner").trim
+  defs = case McpConfig.load_servers(files)
+    Ok(xs): xs
+    Error(msg): return Error(ApiBadRequest(reason: msg))
+  end
+  def = try McpConfig.find_server(defs, sid).or_fail(
+    ApiNotFound(reason: "MCP server '#{sid}' not found in #{McpConfig.mcp_config_path}")
+  )
+  vault = build_vault_from_env(env)
+  mbin = (env.get("MOSH_BIN") or "mosh").trim
+  (manifest_json, tool_names) = try McpClient.fetch_live_manifest(
+    def,
+    if mbin.empty?: "mosh" else: mbin,
+    net,
+    cmd,
+    vault
+  ).map_error(fn(e) ApiConflict(reason: McpClient.to_text(e)) end)
+
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  (_db1, pin) = try McpClient.approve_server_pin(
+    db,
+    def.id,
+    def.transport,
+    manifest_json,
+    tool_names,
+    approver,
+    now
+  ).map_error(fn(e) ApiStorageFailed(reason: McpClient.to_text(e)) end)
+  Ok(Api.json_response(200, pin.to_json))
+end
+
+## POST `/api/sessions/:id/speculate` — opens 2+ isolated world branches for parallel experimentation.
+fn create_speculation(req: Api.Request, id: Text, files: Files, cmd: Command, clock: Clock) : Result(
+  Api.Response,
+  DaemonError
+)
+  doc = try parse_req_json(req)
+  prompt = (doc.text_at("prompt") or "").trim
+  if prompt.empty?
+    return Error(ApiBadRequest(reason: "speculation prompt is required"))
+  end
+  var labels = []
+  case doc.list_at("labels")
+    Some(items):
+      for it in items
+        case it
+          Json.String(s) if not s.trim.empty?: labels = labels.append(s.trim)
+          Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_) | Json
+            .Object(_): Unit
+        end
+      end
+    None: Unit
+  end
+  now = clock.now
+  db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) ApiStorageFailed(reason: e.to_text) end
+  )
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  existing = case Speculate.list_speculations(db, id)
+    Ok(xs): xs
+    Error(_): []
+  end
+  spec_id = "spec_#{id}_#{existing.size + 1}"
+  (_db1, rec) = try Speculate.create_speculation(db, files, cmd, spec_id, id, prompt, labels, now)
+    .map_error(fn(e) ApiStorageFailed(reason: Speculate.to_text(e)) end)
+  j = rec.to_json
+  res = Api.json_response(201, j)
+  Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.speculate.updated", j))
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/speculations`
+fn list_speculations(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  if not rf.exists?(Schema.state_file_path)
+    return Ok(Api.json_response(200, empty_list_json("speculations")))
+  end
+  db = try open_db_ro(rf)
+  items = try Speculate.list_speculations(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Speculate.to_text(e)) end
+  )
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "session_id": Json.String(id),
+        "speculations": Json.Array(items.map(fn(s) s.to_json end))
+      })
+    )
+  )
+end
+
 ## `ReadFiles`-only GET `/api/worlds`
 fn list_worlds(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
   if not rf.exists?(Schema.state_file_path)
     return Ok(Api.json_response(200, empty_list_json("worlds")))
   end
-  db = try Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema()).map_error(
-    fn(e) ApiStorageFailed(reason: e.to_text) end
-  )
+  db = try open_db_ro(rf)
   rows = try Table.scan(Ledger.store(db), Schema.world_workspaces_table(), None, None, 0).map_error(
     fn(e) ApiStorageFailed(reason: e.to_text) end
   )
@@ -559,11 +1090,70 @@ fn list_worlds(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonEr
   Ok(Api.json_response(200, Json.Object({"worlds": Json.Array(arr)})))
 end
 
+## `ReadFiles`-only GET `/api/worlds/:id/diff`
+fn world_diff(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  case Projection.diff_speculative_world_ro(db, rf, id)
+    Error(pe):
+      if pe is Projection.WorkspaceNotFound(world_id: _)
+        Error(ApiNotFound(reason: Projection.to_text(pe)))
+      else
+        Error(ApiStorageFailed(reason: Projection.to_text(pe)))
+      end
+    Ok(pair): Ok(
+      Api.json_response(
+        200,
+        Json.Object({
+          "world_id": Json.String(id),
+          "summary": Json.String(pair.0),
+          "diff": Json.String(pair.1)
+        })
+      )
+    )
+  end
+end
+
+fn map_proj_err(pe: ProjectionError) : DaemonError
+  if pe is Projection.WorkspaceNotFound(world_id: _)
+    ApiNotFound(reason: Projection.to_text(pe))
+  else
+    ApiConflict(reason: Projection.to_text(pe))
+  end
+end
+
+fn map_spec_err(se: SpecError) : DaemonError
+  case se
+    Speculate.BranchNotFound(spec_id: _, world_id: _) | Speculate.SpecNotFound(id: _): ApiNotFound(
+      reason: Speculate.to_text(se)
+    )
+    Speculate.SpecProjErr(pe): map_proj_err(pe)
+    Speculate.SpecLedgerErr(_) | Speculate.SpecTableErr(_): ApiConflict(
+      reason: Speculate.to_text(se)
+    )
+  end
+end
+
 fn empty_world_catalog() : World.Catalog
   World.catalog()
 end
 
-## POST `/api/worlds/:id/land`
+fn find_owning_speculation(db: Ledger.Db, world_id: Text) : Option(Text)
+  case Table.scan(Ledger.store(db), Schema.speculations_table(), None, None, 0)
+    Ok(rows):
+      for pair in rows
+        if pair.1.status == "open" and pair.1.branches.any?(fn(b) b.world_id == world_id end)
+          return Some(pair.1.id)
+        end
+      end
+      None
+    Error(_): None
+  end
+end
+
+## POST `/api/worlds/:id/land` — applies changed files to main workspace (and drops siblings if spec).
 fn land_world(req: Api.Request, id: Text, files: Files, cmd: Command, clock: Clock) : Result(
   Api.Response,
   DaemonError
@@ -574,25 +1164,54 @@ fn land_world(req: Api.Request, id: Text, files: Files, cmd: Command, clock: Clo
   end
   who = doc.text_at("principal") or "owner"
   reason = doc.text_at("reason") or "api land #{id}"
+  force? = doc.bool_at("force") or false
   now = clock.now
   db = try Schema.open_state(files, Schema.state_file_path, now).map_error(
     fn(e) ApiStorageFailed(reason: e.to_text) end
   )
-  case Projection.land_speculative_world(db, cmd, empty_world_catalog(), id, who, reason, now)
-    Error(pe): Error(ApiConflict(reason: Projection.to_text(pe)))
-    Ok(_pair):
-      res = Api.json_response(
-        200,
-        Json.Object({"world_id": Json.String(id), "status": Json.String("landed")})
+  spec_id_opt = case doc.text_at("spec_id")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: find_owning_speculation(db, id)
+  end
+
+  case spec_id_opt
+    Some(spec_id):
+      case Speculate.select_winner(db, files, cmd, spec_id, id, who, force?, now)
+        Error(se): return Error(map_spec_err(se))
+        Ok(triple):
+          touched = triple.2.map(fn(p) Json.String(p) end)
+          payload = Json.Object({
+            "world_id": Json.String(id),
+            "spec_id": Json.String(spec_id),
+            "status": Json.String("landed"),
+            "touched": Json.Array(touched)
+          })
+          res = Api.json_response(200, payload)
+          return Ok(Api.with_sse_publish_json(res, "sessions", "mosh.world.landed", payload))
+      end
+    None:
+      case Projection.land_speculative_world_to_files(
+        db,
+        files,
+        cmd,
+        empty_world_catalog(),
+        id,
+        who,
+        reason,
+        force?,
+        now
       )
-      Ok(
-        Api.with_sse_publish_json(
-          res,
-          "sessions",
-          "mosh.world.landed",
-          Json.Object({"world_id": Json.String(id)})
-        )
-      )
+        Error(pe): return Error(map_proj_err(pe))
+        Ok(triple):
+          touched = triple.2.map(fn(p) Json.String(p) end)
+          payload = Json.Object({
+            "world_id": Json.String(id),
+            "status": Json.String("landed"),
+            "touched": Json.Array(touched)
+          })
+          res = Api.json_response(200, payload)
+          return Ok(Api.with_sse_publish_json(res, "sessions", "mosh.world.landed", payload))
+      end
   end
 end
 

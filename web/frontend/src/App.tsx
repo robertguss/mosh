@@ -22,6 +22,40 @@ interface WorldRec {
   status: string;
 }
 
+interface PendingApprovalItem {
+  id: string;
+  tool_name: string;
+  risk_level: string;
+  risk_reason: string;
+  args_json?: string;
+  status: string;
+}
+
+interface SpeculationBranchItem {
+  world_id: string;
+  label: string;
+  status: string;
+  "verify_passed?"?: boolean;
+  verify_passed?: boolean;
+  diff_summary?: string;
+  spent_usd?: string;
+}
+
+interface SpeculationItem {
+  id: string;
+  session_id: string;
+  prompt: string;
+  branches: SpeculationBranchItem[];
+  winner_world_id?: string | null;
+  status: string;
+}
+
+interface WorldDiffState {
+  world_id: string;
+  summary: string;
+  diff: string;
+}
+
 interface MemoryHit {
   id: string;
   title: string;
@@ -89,6 +123,10 @@ export function App(): React.ReactElement {
   const [liveTools, setLiveTools] = useState<
     Array<{ call_id: string; name: string; done: boolean; ok: boolean; summary: string }>
   >([]);
+  const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
+  const [speculations, setSpeculations] = useState<SpeculationItem[]>([]);
+  const [selectedDiff, setSelectedDiff] = useState<WorldDiffState | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
 
   async function refreshOrient(): Promise<void> {
     try {
@@ -128,6 +166,16 @@ export function App(): React.ReactElement {
       if (re.ok) {
         const de = (await re.json()) as { events?: TurnEventRec[] };
         if (de.events) setEvents(de.events);
+      }
+      const ra = await fetch(`/api/sessions/${encodeURIComponent(sid)}/approvals`);
+      if (ra.ok) {
+        const da = (await ra.json()) as { approvals?: PendingApprovalItem[] };
+        setApprovals((da.approvals ?? []).filter((a) => a.status === "pending"));
+      }
+      const rsp = await fetch(`/api/sessions/${encodeURIComponent(sid)}/speculations`);
+      if (rsp.ok) {
+        const dsp = (await rsp.json()) as { speculations?: SpeculationItem[] };
+        if (dsp.speculations) setSpeculations(dsp.speculations);
       }
     } catch {
       // Ignore transient daemon poll error
@@ -248,6 +296,35 @@ export function App(): React.ReactElement {
     const onInbox = () => {
       setStatusMsg("Live SSE: Inbox message queued");
     };
+    const onApprovalRequested = () => {
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Approval required — review pending prompt above");
+    };
+    const onApprovalDecided = () => {
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Approval decision recorded");
+    };
+    const onTurnCancelling = () => {
+      setStatusMsg("Cancelling active turn...");
+    };
+    const onTurnCancelled = () => {
+      setLiveStream("");
+      setLiveTools([]);
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Turn cancelled");
+    };
+    const onSteerApplied = () => {
+      setStatusMsg("Live SSE: Mid-turn steer injected");
+    };
+    const onFolioFolded = () => {
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Live SSE: Context folio folded");
+    };
+    const onSpeculateUpdated = () => {
+      void refreshWorlds();
+      void refreshSessionsAndEvents(activeSessionId);
+      setStatusMsg("Live SSE: Speculation branch updated");
+    };
 
     es.addEventListener("mosh.turn", onTurn as EventListener);
     es.addEventListener("mosh.token.delta", onTokenDelta as EventListener);
@@ -256,6 +333,13 @@ export function App(): React.ReactElement {
     es.addEventListener("mosh.governance.loaded", onGovLoaded as EventListener);
     es.addEventListener("mosh.step.done", onStepDone);
     es.addEventListener("mosh.turn.done", onTurnDone);
+    es.addEventListener("mosh.turn.cancelling", onTurnCancelling);
+    es.addEventListener("mosh.turn.cancelled", onTurnCancelled);
+    es.addEventListener("mosh.steer.applied", onSteerApplied);
+    es.addEventListener("mosh.approval.requested", onApprovalRequested);
+    es.addEventListener("mosh.approval.decided", onApprovalDecided);
+    es.addEventListener("mosh.folio.folded", onFolioFolded);
+    es.addEventListener("mosh.speculate.updated", onSpeculateUpdated);
     es.addEventListener("mosh.recon.indexed", onIndexed);
     es.addEventListener("mosh.world.landed", onWorld);
     es.addEventListener("mosh.world.dropped", onWorld);
@@ -331,6 +415,64 @@ export function App(): React.ReactElement {
     await refreshWorlds();
   }
 
+  async function cancelTurn(): Promise<void> {
+    const target = activeSessionId || "default";
+    const res = await fetch(`/api/sessions/${encodeURIComponent(target)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    setStatusMsg(res.ok ? `Cancelling active turn -> ${target}` : `Cancel HTTP ${res.status}`);
+  }
+
+  async function decideApproval(
+    approvalId: string,
+    decision: "allow_once" | "allow_session" | "deny",
+  ): Promise<void> {
+    setBusyAction(true);
+    try {
+      const target = activeSessionId || "default";
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(target)}/approvals/${encodeURIComponent(approvalId)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision, approver: "owner" }),
+        },
+      );
+      setStatusMsg(res.ok ? `Approval ${approvalId}: ${decision}` : `Approval HTTP ${res.status}`);
+      await refreshSessionsAndEvents(target);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function viewWorldDiff(worldId: string): Promise<void> {
+    const res = await fetch(`/api/worlds/${encodeURIComponent(worldId)}/diff`);
+    if (!res.ok) {
+      setStatusMsg(`Diff failed HTTP ${res.status}`);
+      return;
+    }
+    const data = (await res.json()) as WorldDiffState;
+    setSelectedDiff(data);
+  }
+
+  async function landSpecWinner(worldId: string, specId: string): Promise<void> {
+    setBusyAction(true);
+    try {
+      const res = await fetch(`/api/worlds/${encodeURIComponent(worldId)}/land`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ principal: "owner", spec_id: specId, reason: "web land winner" }),
+      });
+      setStatusMsg(res.ok ? `Landed winner ${worldId}` : `Land HTTP ${res.status}`);
+      await refreshWorlds();
+      await refreshSessionsAndEvents(activeSessionId);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   return (
     <div className="shell">
       <header className="nav">
@@ -386,7 +528,7 @@ export function App(): React.ReactElement {
             )}
           </section>
           <section className="card">
-            <h3>Live Steer Interrupt ({activeSessionId})</h3>
+            <h3>Live Steer &amp; Turn Control ({activeSessionId})</h3>
             <form onSubmit={(e) => void submitSteer(e)} style={{ display: "flex", gap: 8 }}>
               <input
                 type="text"
@@ -397,9 +539,47 @@ export function App(): React.ReactElement {
               <button className="primary" type="submit">
                 Steer
               </button>
+              <button className="tab" type="button" onClick={() => void cancelTurn()}>
+                Cancel Turn
+              </button>
             </form>
             {statusMsg && <p className="mono">{statusMsg}</p>}
           </section>
+          {approvals.length > 0 && (
+            <section className="card" style={{ gridColumn: "1 / -1", borderColor: "#d97706" }}>
+              <h3>Pending Approvals ({approvals.length})</h3>
+              {approvals.map((ap) => (
+                <div key={ap.id} style={{ marginBottom: 10 }}>
+                  <div className="mono">
+                    <strong>[{ap.tool_name}]</strong> ({ap.risk_level}) — {ap.risk_reason}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                    <button
+                      className="primary"
+                      disabled={busyAction}
+                      onClick={() => void decideApproval(ap.id, "allow_once")}
+                    >
+                      Allow Once
+                    </button>
+                    <button
+                      className="tab"
+                      disabled={busyAction}
+                      onClick={() => void decideApproval(ap.id, "allow_session")}
+                    >
+                      Allow Session
+                    </button>
+                    <button
+                      className="tab"
+                      disabled={busyAction}
+                      onClick={() => void decideApproval(ap.id, "deny")}
+                    >
+                      Deny
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
           {(liveStream || liveTools.length > 0) && (
             <section className="card" style={{ gridColumn: "1 / -1" }}>
               <h3>Live Streaming Output ({activeSessionId})</h3>
@@ -478,41 +658,101 @@ export function App(): React.ReactElement {
       )}
 
       {tab === "worlds" && (
-        <section className="card">
-          <h3>Speculative Worlds & Claims ({worlds.length})</h3>
-          {worlds.length === 0 ? (
-            <p className="mono">No open speculative worlds.</p>
-          ) : (
-            worlds.map((w) => (
-              <div
-                key={w.world_id}
-                className="mono"
-                style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}
-              >
-                <span>
-                  {w.world_id} [{w.status}] -&gt; {w.workspace_path}
-                </span>
-                {w.status === "open" && (
-                  <>
-                    <button
-                      className="primary"
-                      onClick={() => void actOnWorld(w.world_id, "land")}
-                    >
-                      Land
-                    </button>
-                    <button
-                      className="tab"
-                      onClick={() => void actOnWorld(w.world_id, "drop")}
-                    >
-                      Drop
-                    </button>
-                  </>
-                )}
+        <div className="grid">
+          <section className="card">
+            <h3>Speculative Worlds &amp; Claims ({worlds.length})</h3>
+            {worlds.length === 0 ? (
+              <p className="mono">No open speculative worlds.</p>
+            ) : (
+              worlds.map((w) => (
+                <div
+                  key={w.world_id}
+                  className="mono"
+                  style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}
+                >
+                  <span>
+                    {w.world_id} [{w.status}] -&gt; {w.workspace_path}
+                  </span>
+                  <button className="tab" onClick={() => void viewWorldDiff(w.world_id)}>
+                    View Diff
+                  </button>
+                  {w.status === "open" && (
+                    <>
+                      <button
+                        className="primary"
+                        onClick={() => void actOnWorld(w.world_id, "land")}
+                      >
+                        Land
+                      </button>
+                      <button
+                        className="tab"
+                        onClick={() => void actOnWorld(w.world_id, "drop")}
+                      >
+                        Drop
+                      </button>
+                    </>
+                  )}
+                </div>
+              ))
+            )}
+            {statusMsg && <p className="mono">{statusMsg}</p>}
+          </section>
+          <section className="card">
+            <h3>Parallel Speculations ({speculations.length})</h3>
+            {speculations.length === 0 ? (
+              <p className="mono">Run `mosh speculate "..."` or `/speculate` in TUI.</p>
+            ) : (
+              speculations.map((sp) => (
+                <div key={sp.id} className="mono" style={{ marginBottom: 10 }}>
+                  <div>
+                    <strong>{sp.id}</strong> [{sp.status}] — {sp.prompt}
+                  </div>
+                  {sp.branches.map((br) => {
+                    const verified = br.verify_passed ?? br["verify_passed?"] ?? false;
+                    return (
+                      <div
+                        key={br.world_id}
+                        style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 4 }}
+                      >
+                        <span>
+                          {br.label} ({br.world_id}) [{br.status} | {verified ? "PASS" : "FAIL"} |{" "}
+                          {br.diff_summary ?? ""}]
+                        </span>
+                        <button className="tab" onClick={() => void viewWorldDiff(br.world_id)}>
+                          Diff
+                        </button>
+                        {sp.status === "open" && br.status !== "dropped" && (
+                          <button
+                            className="primary"
+                            disabled={busyAction}
+                            onClick={() => void landSpecWinner(br.world_id, sp.id)}
+                          >
+                            Land Winner
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </section>
+          {selectedDiff && (
+            <section className="card" style={{ gridColumn: "1 / -1" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <h3>
+                  World Diff: {selectedDiff.world_id} ({selectedDiff.summary})
+                </h3>
+                <button className="tab" onClick={() => setSelectedDiff(null)}>
+                  Close
+                </button>
               </div>
-            ))
+              <pre className="mono" style={{ whiteSpace: "pre-wrap" }}>
+                {selectedDiff.diff || "(no diff changes)"}
+              </pre>
+            </section>
           )}
-          {statusMsg && <p className="mono">{statusMsg}</p>}
-        </section>
+        </div>
       )}
     </div>
   );

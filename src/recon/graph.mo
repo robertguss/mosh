@@ -7,6 +7,7 @@ expose ReconError(..),
 SyncStats(..),
 to_text,
 index_file,
+remove_file,
 sync_mo_index_json,
 mark_file_coverage,
 link_test,
@@ -560,6 +561,56 @@ fn index_file(db0: Db, files: Files, cmd: Command, rel_path: Text, now: Time) : 
     indexed_at: now
   )
   persist_indexed_file(db0, frec, syms, edges, now)
+end
+
+## Prunes a deleted file's metadata, symbols, FTS entries, and outgoing call edges from Recon.
+fn remove_file(db0: Db, rel_path: Text, now: Time) : Result(Db, ReconError)
+  syms = case list_symbols_in_file(db0, rel_path)
+    Ok(xs): xs
+    Error(_): []
+  end
+  var edge_ids = []
+  case Table.scan(Ledger.store(db0), Schema.code_edges_table(), None, None, 0)
+    Ok(rows):
+      for pair in rows
+        if pair.1.from_file == rel_path
+          edge_ids = edge_ids.append(pair.0)
+        end
+      end
+    Error(_): Unit
+  end
+  meta = WriteMeta(
+    principal: "mosh:recon",
+    action: "recon_remove",
+    reason: "remove #{rel_path}",
+    at: now
+  )
+  Ledger.transact(
+    db0,
+    meta,
+    "remove #{rel_path}",
+    Json.Object({"path": Json.String(rel_path)}),
+    fn(e) ReconLedgerErr(e) end,
+    fn(tx0)
+      var tx = try Table.delete(tx0, Schema.code_files_table(), rel_path).map_error(
+        fn(te) ReconTableErr(te) end
+      )
+      for s in syms
+        tx = try Table.delete(tx, Schema.code_symbols_table(), s.id).map_error(
+          fn(te) ReconTableErr(te) end
+        )
+        tx = try Fts.tx_remove_document(tx, Schema.symbols_fts(), s.id).map_error(
+          fn(fe) ReconFtsErr(fe) end
+        )
+      end
+      for eid in edge_ids
+        tx = try Table.delete(tx, Schema.code_edges_table(), eid).map_error(
+          fn(te) ReconTableErr(te) end
+        )
+      end
+      Ok((tx, Unit))
+    end
+  ).map(fn(p) p.0 end)
 end
 
 fn mark_file_coverage(db0: Db, rel_path: Text, tag: CoverageTag, now: Time) : Result(Db, ReconError)

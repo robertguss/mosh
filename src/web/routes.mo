@@ -76,7 +76,7 @@ fn open_ro(rf: ReadFiles) : Result(Option(Ledger.Db), WebError)
   if not rf.exists?(Schema.state_file_path)
     return Ok(None)
   end
-  case Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema())
+  case Schema.open_state_ro(rf, Schema.state_file_path)
     Ok(db): Ok(Some(db))
     Error(le): Error(WebStorageErr(reason: Ledger.to_text(le)))
   end

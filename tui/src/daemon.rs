@@ -66,6 +66,9 @@ impl EphemeralDaemon {
             }
         }
         cmd.env("MOSH_INTERNAL_TOKEN", generate_internal_token());
+        if let Ok(exe) = env::current_exe() {
+            cmd.env("MOSH_BIN", exe);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             let _ = fs::remove_dir_all(&temp_dir);

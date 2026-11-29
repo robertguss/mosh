@@ -78,7 +78,7 @@ fn open_ro_or_none(rf: ReadFiles) : Option(Ledger.Db)
   if not rf.exists?(Schema.state_file_path)
     return None
   end
-  case Ledger.open_read_only(rf, Schema.state_file_path, Schema.schema())
+  case Schema.open_state_ro(rf, Schema.state_file_path)
     Ok(db): Some(db)
     Error(_): None
   end

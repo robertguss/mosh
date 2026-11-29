@@ -183,7 +183,8 @@ test "worker persists multi-turn history into mosh_messages, runs multi-step too
   assert Sessions.create_session(db0, "s_multi", "Multi Turn", cfg, None, None, now) is Ok(sp)
   assert Inbox.enqueue(sp.0, "inb_m1", "s_multi", Queue, "cli", "inspect demo", 1, now) is Ok(ip1)
 
-  sys_p = "You are Mosh, a surgical, deterministic-first software engineer."
+  cmd = Command.fake(Command.replies([]))
+  sys_p = Loop.build_session_system_prompt(ip1.0, files, cmd)
   u1 = TurnMessage(
     role: User,
     text: "inspect demo",
@@ -251,7 +252,6 @@ test "worker persists multi-turn history into mosh_messages, runs multi-step too
       )
     ])
   )
-  cmd = Command.fake(Command.replies([]))
   vault = Capseal.from_pairs([
     ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "api.anthropic.com", "sk-w")
   ])

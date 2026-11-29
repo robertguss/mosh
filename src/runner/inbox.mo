@@ -4,6 +4,7 @@ module Runner.Inbox
 expose InboxError(..),
 to_text,
 enqueue,
+enqueue_locked,
 list_pending,
 claim_next_prioritized,
 mark_delivered,
@@ -52,6 +53,44 @@ fn enqueue(
   meta = WriteMeta(principal: sender, action: "inbox_enqueue", reason: "enqueue #{id}", at: now)
   Ledger.transact(
     db,
+    meta,
+    "enqueue inbox '#{id}'",
+    Json.Object({"id": Json.String(id), "session_id": Json.String(session_id)}),
+    fn(e) InboxLedgerErr(e) end,
+    fn(tx)
+      t1 = try Table.put(tx, Schema.inbox_table(), id, item)
+      Ok((t1, item))
+    end
+  )
+end
+
+## Advisory-locked concurrent inbox enqueue (`POST /api/sessions/:id/inbox`) safe across workers.
+fn enqueue_locked(
+  files: Files,
+  id: Text,
+  session_id: Text,
+  kind: InboxKind,
+  sender: Text,
+  body: Text,
+  seq: Int,
+  now: Time
+) : Result(InboxItem, InboxError)
+  item = InboxItem(
+    id: id,
+    session_id: session_id,
+    kind: kind,
+    sender: sender,
+    body: body,
+    status: Pending,
+    seq: seq,
+    created_at: now,
+    updated_at: now
+  )
+  meta = WriteMeta(principal: sender, action: "inbox_enqueue", reason: "enqueue #{id}", at: now)
+  Ledger.transact_locked(
+    files,
+    Schema.state_file_path,
+    Schema.schema(),
     meta,
     "enqueue inbox '#{id}'",
     Json.Object({"id": Json.String(id), "session_id": Json.String(session_id)}),

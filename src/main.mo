@@ -1,4 +1,4 @@
-## Mosh Local-First `mo serve` Daemon Entrypoint.
+## Mosh Local-First `mo serve` Daemon Entrypoint (`v0.3.0`).
 module Main
 use Daemon.Server
 use Daemon.Worker
@@ -12,8 +12,16 @@ api
   get "/health" Server.health
   get "/api/orient" Server.orient
   post "/api/index" Server.run_index
+  get "/api/git/status" Server.git_status
+  get "/api/git/diff" Server.git_diff
+  get "/api/complete" Server.complete_symbols_and_files
   post "/internal/sse" Server.publish_internal_sse
   post "/mcp" McpServer.handle_mcp
+
+  scope "/api/mcp"
+    get "/servers" Server.list_mcp_servers
+    post "/approve" Server.approve_mcp_server
+  end
 
   scope "/app"
     get "" Routes.sessions_index
@@ -30,7 +38,15 @@ api
     post "" Server.create_session
     post "/:id/config" Server.update_session_config
     get "/:id/checkpoints" Server.list_session_checkpoints
+    get "/:id/checkpoints/:cp_id/diff" Server.checkpoint_diff
     post "/:id/undo" Server.undo_session_checkpoint
+    post "/:id/cancel" Server.cancel_session_turn
+    get "/:id/approvals" Server.list_session_approvals
+    post "/:id/approvals/:aid" Worker.decide_and_resume_approval
+    post "/:id/fold" Server.fold_session_folio
+    get "/:id/cost" Server.session_cost_breakdown
+    post "/:id/speculate" Server.create_speculation
+    get "/:id/speculations" Server.list_speculations
     get "/:id/events" Server.session_events
     get "/:id/messages" Server.session_messages
     get "/:id/stream" Server.session_stream
@@ -40,6 +56,8 @@ api
 
   scope "/api/worlds"
     get "" Server.list_worlds
+    get "/:id/diff" Server.world_diff
+    post "/:id/run" Worker.run_speculative_world_turn
     post "/:id/land" Server.land_world
     post "/:id/drop" Server.drop_world
   end

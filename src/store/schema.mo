@@ -1,9 +1,11 @@
-## Mosh Single-File MoDB Schema (`.mosh/state.modb`):
+## Mosh Single-File MoDB Schema (`.mosh/state.modb`, v2):
 ## Unifies sessions, append-only turn events, offloaded blobs, deterministic folios,
-## durable queue/steer inbox items, and MCP SHA-256 tool pins inside one ACID file.
+## durable queue/steer inbox items, MCP pins, approvals, fold cursors, and speculations
+## inside one ACID file, alongside lock-free per-session cancellation flags.
 module Store.Schema
 expose state_file_path,
 schema,
+schema_v1,
 sessions_table,
 turns_table,
 turns_by_session_index,
@@ -32,23 +34,39 @@ checkpoints_by_session_index,
 world_workspaces_table,
 extensions_table,
 rlm_queries_table,
-open_state
+approvals_table,
+approvals_by_session_index,
+approval_grants_table,
+approval_grants_by_session_index,
+fold_cursors_table,
+speculations_table,
+speculations_by_session_index,
+cancel_flag_path,
+is_cancel_requested?,
+set_cancel_flag,
+clear_cancel_flag,
+open_state,
+open_state_ro
 use Modb.Fts{FtsIndex}
 use Modb.Ledger{Db, LedgerError, Schema}
 use Modb.Table{Index, Table}
 use Types{
+  ApprovalGrantRec,
   CheckpointRec,
   CodeEdgeRec,
   CodeFileRec,
   CodeSymbolRec,
   ExtensionRec,
+  FoldCursorRec,
   FolioEntry,
   InboxItem,
   McpServerPin,
   OffloadedBlob,
+  PendingApprovalRec,
   RlmSubQueryRec,
   SessionMessageRec,
   SessionMeta,
+  SpeculationRec,
   TestLinkRec,
   TurnEvent,
   VerifiedMemoryRec,
@@ -57,9 +75,17 @@ use Types{
 
 state_file_path = ".mosh/state.modb"
 
-fn schema() : Schema
+fn schema_v1() : Schema
   Ledger.schema(1).with_require_reason(false).with_migration(
     Ledger.migration(1, "initialize mosh schema", fn(tx) Ok(tx) end)
+  )
+end
+
+fn schema() : Schema
+  Ledger.schema(2).with_require_reason(false).with_migration(
+    Ledger.migration(1, "initialize mosh schema", fn(tx) Ok(tx) end)
+  ).with_migration(
+    Ledger.migration(2, "add approvals, fold cursors, and speculations", fn(tx) Ok(tx) end)
   )
 end
 
@@ -177,6 +203,70 @@ fn rlm_queries_table() : Table(Text, RlmSubQueryRec)
   Table.text_key[RlmSubQueryRec]("mosh_rlm_queries")
 end
 
+fn approvals_by_session_index() : Index(Text, PendingApprovalRec, Text)
+  Table.text_index[Text, PendingApprovalRec]("mosh_approvals_by_session", fn(a) a.session_id end)
+end
+
+fn approvals_table() : Table(Text, PendingApprovalRec)
+  Table.text_key[PendingApprovalRec]("mosh_approvals").with_index(approvals_by_session_index())
+end
+
+fn approval_grants_by_session_index() : Index(Text, ApprovalGrantRec, Text)
+  Table.text_index[Text, ApprovalGrantRec](
+    "mosh_approval_grants_by_session",
+    fn(g) g.session_id end
+  )
+end
+
+fn approval_grants_table() : Table(Text, ApprovalGrantRec)
+  Table.text_key[ApprovalGrantRec]("mosh_approval_grants").with_index(
+    approval_grants_by_session_index()
+  )
+end
+
+fn fold_cursors_table() : Table(Text, FoldCursorRec)
+  Table.text_key[FoldCursorRec]("mosh_fold_cursors")
+end
+
+fn speculations_by_session_index() : Index(Text, SpeculationRec, Text)
+  Table.text_index[Text, SpeculationRec]("mosh_speculations_by_session", fn(s) s.session_id end)
+end
+
+fn speculations_table() : Table(Text, SpeculationRec)
+  Table.text_key[SpeculationRec]("mosh_speculations").with_index(speculations_by_session_index())
+end
+
+fn sanitize_flag_id(session_id: Text) : Text
+  session_id.replace("/", "_").replace("..", "_").replace(" ", "_").trim
+end
+
+## Returns workspace-relative lock-free cancellation flag path for `session_id`.
+fn cancel_flag_path(session_id: Text) : Text
+  clean = sanitize_flag_id(session_id)
+  if clean.empty?
+    ".mosh/runtime/default.cancel"
+  else
+    ".mosh/runtime/#{clean}.cancel"
+  end
+end
+
+fn is_cancel_requested?(files: Files, session_id: Text) : Bool
+  files.exists?(cancel_flag_path(session_id))
+end
+
+fn set_cancel_flag(files: Files, session_id: Text) : Result(Unit, FileError)
+  _mk = files.make_folder(".mosh/runtime")
+  files.write_text(cancel_flag_path(session_id), "cancel\n")
+end
+
+fn clear_cancel_flag(files: Files, session_id: Text) : Unit
+  p = cancel_flag_path(session_id)
+  if files.exists?(p)
+    _rm = files.remove(p)
+  end
+  Unit
+end
+
 fn open_state(files: Files, path: Text, now: Time) : Result(Db, LedgerError)
   if path.contains?("/")
     parts = path.split("/")
@@ -188,4 +278,17 @@ fn open_state(files: Files, path: Text, now: Time) : Result(Db, LedgerError)
     end
   end
   Ledger.open(files, path, schema(), now)
+end
+
+## Opens existing store read-only via `ReadFiles`, tolerating pre-migration v1 databases cleanly.
+fn open_state_ro(rf: ReadFiles, path: Text) : Result(Db, LedgerError)
+  case Ledger.open_read_only(rf, path, schema())
+    Ok(db): Ok(db)
+    Error(le):
+      if le is Ledger.InvalidMigration(reason: _)
+        Ledger.open_read_only(rf, path, schema_v1())
+      else
+        Error(le)
+      end
+  end
 end

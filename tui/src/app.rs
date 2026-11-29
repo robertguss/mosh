@@ -2,7 +2,10 @@
 
 use serde_json::Value;
 
-use crate::client::{SessionMessageDto, SessionSummary, TurnEventDto, WorldDto};
+use crate::client::{
+    CompleteReplyDto, McpServerDto, SessionMessageDto, SessionSummary, SpeculationDto,
+    TurnEventDto, WorldDto,
+};
 use crate::sse::SseFrame;
 
 /// Active focus panel inside Mosh's workbench UI.
@@ -44,6 +47,101 @@ pub struct SessionsPickerState {
     pub selected: usize,
 }
 
+/// Interactive confirmation modal triggered by `WaitingApproval` / `mosh.approval.requested`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalModalState {
+    /// Approval request ID (`appr_...`).
+    pub approval_id: String,
+    /// Gated tool name (`shell`, `edit`, `world`, `mcp`).
+    pub tool_name: String,
+    /// Risk tier (`medium`, `high`).
+    pub risk_level: String,
+    /// Human-readable operation summary.
+    pub risk_reason: String,
+    /// Short argument preview.
+    pub args_preview: String,
+}
+
+/// Scrollable unified diff viewer modal state (`/diff` or Panel 3 `v`/`Enter`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffModalState {
+    /// Modal border title.
+    pub title: String,
+    /// Unified diff body lines.
+    pub diff_text: String,
+    /// Vertical line scroll offset.
+    pub scroll: u16,
+    /// Optional speculative world ID (enables `l`=Land, `d`=Drop shortcuts).
+    pub world_id: Option<String>,
+    /// Optional owning speculation ID for sibling cleanup on Land.
+    pub spec_id: Option<String>,
+    /// Optional checkpoint ID (enables `u`=Undo shortcut).
+    pub checkpoint_id: Option<String>,
+}
+
+/// Interactive `/mcp` server list & SHA-256 pinning modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpModalState {
+    /// Server entries loaded from `/api/mcp/servers`.
+    pub servers: Vec<McpServerDto>,
+    /// Currently highlighted index inside `servers`.
+    pub selected: usize,
+}
+
+/// Single `/` command or `@file`/`@symbol` completion suggestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// Primary display label.
+    pub label: String,
+    /// Text inserted into the prompt on `Tab`/`Enter`.
+    pub insert_text: String,
+    /// Secondary hint/location text.
+    pub detail: String,
+}
+
+/// Floating autocomplete popup anchored above Panel 5 Input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionState {
+    /// Unicode scalar start offset inside `input_buf` replaced on accept.
+    pub prefix_start: usize,
+    /// Ranked candidate items.
+    pub items: Vec<CompletionItem>,
+    /// Highlighted candidate index.
+    pub selected: usize,
+}
+
+const SLASH_COMMANDS: [(&str, &str); 14] = [
+    ("/help", "Show keybindings and slash commands"),
+    (
+        "/diff",
+        "Inspect latest checkpoint or staged git diff (/diff staged)",
+    ),
+    ("/status", "Show compact git working tree status"),
+    ("/compact", "Fold older completed turns with 0-LLM Folio"),
+    ("/cost", "Show exact USD cost & KV cache savings breakdown"),
+    (
+        "/speculate",
+        "Run parallel speculative branches (/speculate <task>)",
+    ),
+    (
+        "/mcp",
+        "Inspect & SHA-256 approve configured .mosh/mcp.json servers",
+    ),
+    (
+        "/steer",
+        "Inject mid-turn steering note (/steer <instruction>)",
+    ),
+    ("/undo", "Rollback latest Tier-1 edit checkpoint"),
+    ("/index", "Re-crawl workspace into Recon-in-MoDB"),
+    (
+        "/model",
+        "Switch provider/model (/model <provider> <model>)",
+    ),
+    ("/sessions", "Open persisted session picker"),
+    ("/clear", "Start a fresh session"),
+    ("/quit", "Exit Mosh TUI"),
+];
+
 /// Pure application state rendered into Ratatui's panels.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -73,6 +171,8 @@ pub struct AppState {
     pub output_tokens: i64,
     /// Cumulative cache-read tokens.
     pub cache_read_tokens: i64,
+    /// Cumulative cache-write tokens.
+    pub cache_write_tokens: i64,
     /// KV-cache prefix stability indicator.
     pub kv_cache_status: String,
     /// Dynamic session taint badge (`CLEAN` or `TAINTED`).
@@ -81,6 +181,10 @@ pub struct AppState {
     pub sse_connected: bool,
     /// True while a synchronous or multi-step turn is actively running.
     pub busy: bool,
+    /// True while cooperative cancellation has been sent for the active turn.
+    pub cancelling: bool,
+    /// Whether `--yes` auto-approve mode is enabled for non-security gates.
+    pub auto_approve: bool,
     /// Prompt currently in-flight before `mosh_messages` reloads.
     pub pending_user_prompt: Option<String>,
     /// Live streamed assistant tokens accumulated during an active step.
@@ -99,6 +203,16 @@ pub struct AppState {
     pub history_idx: Option<usize>,
     /// Optional interactive `/sessions` modal overlay.
     pub sessions_modal: Option<SessionsPickerState>,
+    /// Optional interactive `WaitingApproval` confirmation modal.
+    pub pending_approval: Option<ApprovalModalState>,
+    /// Optional scrollable unified diff modal.
+    pub diff_modal: Option<DiffModalState>,
+    /// Optional interactive `/mcp` approval modal.
+    pub mcp_modal: Option<McpModalState>,
+    /// Optional `/` or `@` autocomplete popup.
+    pub completion: Option<CompletionState>,
+    /// Latest coordinated `/speculate` run status for this session.
+    pub active_speculation: Option<SpeculationDto>,
     /// Active UI focus panel.
     pub focus: ActivePanel,
     /// Non-blocking status notification line.
@@ -123,10 +237,13 @@ impl AppState {
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
+            cache_write_tokens: 0,
             kv_cache_status: "KV:PINNED".to_string(),
             tainted: false,
             sse_connected: false,
             busy: false,
+            cancelling: false,
+            auto_approve: false,
             pending_user_prompt: None,
             streaming_buf: String::new(),
             active_tools: Vec::new(),
@@ -136,8 +253,25 @@ impl AppState {
             input_history: Vec::new(),
             history_idx: None,
             sessions_modal: None,
+            pending_approval: None,
+            diff_modal: None,
+            mcp_modal: None,
+            completion: None,
+            active_speculation: None,
             focus: ActivePanel::Input,
-            status_line: "Enter=send | /help /sessions /model /undo /steer /quit".to_string(),
+            status_line: "Enter=send | Esc=cancel | /help /diff /cost /compact /speculate /mcp"
+                .to_string(),
+        }
+    }
+
+    /// Computes rounded prompt-cache read hit ratio percentage (`0..=100`).
+    #[must_use]
+    pub fn cache_hit_pct(&self) -> i64 {
+        let total_in = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        if total_in <= 0 {
+            0
+        } else {
+            (self.cache_read_tokens * 100) / total_in
         }
     }
 
@@ -149,6 +283,7 @@ impl AppState {
         self.input_tokens = sess.total_input_tokens;
         self.output_tokens = sess.total_output_tokens;
         self.cache_read_tokens = sess.total_cache_read_tokens;
+        self.cache_write_tokens = sess.total_cache_write_tokens;
         if let Some(mid) = sess.model_id() {
             self.model_id = mid.to_string();
         }
@@ -202,9 +337,112 @@ impl AppState {
         self.history_idx = None;
     }
 
+    /// Inserts a multi-line or pasted string cleanly at `input_cursor` (normalizing `\r\n`).
+    pub fn insert_str(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let clamped = self.input_cursor.min(self.char_count());
+        let byte_idx = self.char_to_byte_idx(clamped);
+        self.input_buf.insert_str(byte_idx, &normalized);
+        self.input_cursor = clamped + normalized.chars().count();
+        self.history_idx = None;
+    }
+
     /// Inserts a newline at `input_cursor` for multi-line prompts.
     pub fn insert_newline(&mut self) {
         self.insert_char('\n');
+    }
+
+    /// Detects an active `/` command or `@file`/`@symbol` completion token immediately before cursor.
+    #[must_use]
+    pub fn current_completion_trigger(&self) -> Option<(usize, String)> {
+        let clamped = self.input_cursor.min(self.char_count());
+        let chars: Vec<char> = self.input_buf.chars().take(clamped).collect();
+        if chars.first().copied() == Some('/') && !chars.iter().any(|c| c.is_whitespace()) {
+            return Some((0, chars.into_iter().collect()));
+        }
+        let mut start = chars.len();
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start < chars.len() && chars[start] == '@' {
+            let tok: String = chars[start..].iter().collect();
+            return Some((start, tok));
+        }
+        None
+    }
+
+    /// Filters built-in slash commands into the floating completion popup.
+    pub fn open_slash_completion(&mut self, prefix: &str) {
+        let low = prefix.to_ascii_lowercase();
+        let items: Vec<CompletionItem> = SLASH_COMMANDS
+            .iter()
+            .filter(|(cmd, _)| cmd.starts_with(&low))
+            .map(|(cmd, desc)| CompletionItem {
+                label: (*cmd).to_string(),
+                insert_text: (*cmd).to_string(),
+                detail: (*desc).to_string(),
+            })
+            .collect();
+        if items.is_empty() {
+            self.completion = None;
+        } else {
+            self.completion = Some(CompletionState {
+                prefix_start: 0,
+                items,
+                selected: 0,
+            });
+        }
+    }
+
+    /// Populates `@file` / `@symbol` autocomplete suggestions returned by `GET /api/complete`.
+    pub fn set_remote_completion(&mut self, prefix_start: usize, reply: &CompleteReplyDto) {
+        let mut items = Vec::new();
+        for f in &reply.files {
+            items.push(CompletionItem {
+                label: format!("@{f}"),
+                insert_text: format!("@{f}"),
+                detail: "file".to_string(),
+            });
+        }
+        for s in &reply.symbols {
+            items.push(CompletionItem {
+                label: format!("@{}", s.name),
+                insert_text: format!("@{}", s.name),
+                detail: format!("{} {}:{}", s.kind, s.file, s.line),
+            });
+        }
+        if items.is_empty() {
+            self.completion = None;
+        } else {
+            self.completion = Some(CompletionState {
+                prefix_start,
+                items,
+                selected: 0,
+            });
+        }
+    }
+
+    /// Applies the highlighted completion candidate at `[prefix_start..input_cursor]` cleanly.
+    pub fn apply_selected_completion(&mut self) -> bool {
+        let Some(comp) = self.completion.take() else {
+            return false;
+        };
+        let Some(item) = comp.items.get(comp.selected) else {
+            return false;
+        };
+        let clamped_end = self.input_cursor.min(self.char_count());
+        let start_char = comp.prefix_start.min(clamped_end);
+        let b_start = self.char_to_byte_idx(start_char);
+        let b_end = self.char_to_byte_idx(clamped_end);
+        let mut replacement = item.insert_text.clone();
+        if !replacement.ends_with(' ') {
+            replacement.push(' ');
+        }
+        let rep_chars = replacement.chars().count();
+        self.input_buf.replace_range(b_start..b_end, &replacement);
+        self.input_cursor = start_char + rep_chars;
+        self.history_idx = None;
+        true
     }
 
     /// Deletes the character immediately before `input_cursor`.
@@ -472,6 +710,9 @@ impl AppState {
                     if let Some(n) = v.get("cache_read_tokens").and_then(Value::as_i64) {
                         self.cache_read_tokens = n;
                     }
+                    if let Some(n) = v.get("cache_write_tokens").and_then(Value::as_i64) {
+                        self.cache_write_tokens = n;
+                    }
                 }
                 self.streaming_buf.clear();
             }
@@ -488,8 +729,97 @@ impl AppState {
                     self.status_line = msg.to_string();
                 }
             }
+            Some("mosh.approval.requested") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let approval_id = v
+                        .get("approval_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let tool_name = v
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let risk_level = v
+                        .get("risk_level")
+                        .and_then(Value::as_str)
+                        .unwrap_or("high")
+                        .to_string();
+                    let risk_reason = v
+                        .get("risk_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let args_preview = v
+                        .get("args_preview")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.busy = false;
+                    self.cancelling = false;
+                    self.status_line = format!("Approval required for {tool_name} [y/a/n]");
+                    self.pending_approval = Some(ApprovalModalState {
+                        approval_id,
+                        tool_name,
+                        risk_level,
+                        risk_reason,
+                        args_preview,
+                    });
+                }
+            }
+            Some("mosh.approval.decided") => {
+                self.pending_approval = None;
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let dec = v.get("decision").and_then(Value::as_str).unwrap_or("");
+                    let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("");
+                    self.status_line = format!("Approval decided ({dec}) for {tool}");
+                }
+            }
+            Some("mosh.turn.cancelling") => {
+                self.cancelling = true;
+                self.status_line = "Cancelling active turn...".to_string();
+            }
+            Some("mosh.turn.cancelled") => {
+                self.busy = false;
+                self.cancelling = false;
+                self.pending_user_prompt = None;
+                self.streaming_buf.clear();
+                self.active_tools.clear();
+                self.status_line = "Turn cancelled.".to_string();
+            }
+            Some("mosh.steer.applied") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                    && let Some(prev) = v.get("preview").and_then(Value::as_str)
+                {
+                    self.status_line = format!("Steer injected mid-turn: {prev}");
+                }
+            }
+            Some("mosh.folio.folded") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let fid = v.get("folio_id").and_then(Value::as_str).unwrap_or("folio");
+                    self.status_line = format!("Context folded cleanly ({fid})");
+                }
+            }
+            Some("mosh.speculate.updated") => {
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    if let Some(spec_val) = v.get("speculation")
+                        && let Ok(spec) = serde_json::from_value::<SpeculationDto>(spec_val.clone())
+                    {
+                        self.active_speculation = Some(spec);
+                    }
+                    let wid = v.get("world_id").and_then(Value::as_str).unwrap_or("");
+                    let st = v.get("status").and_then(Value::as_str).unwrap_or("updated");
+                    self.status_line = if wid.is_empty() {
+                        "Speculative branches updated".to_string()
+                    } else {
+                        format!("Speculate {wid}: {st}")
+                    };
+                }
+            }
             Some("mosh.turn.done") => {
                 self.busy = false;
+                self.cancelling = false;
                 self.pending_user_prompt = None;
                 self.streaming_buf.clear();
                 self.active_tools.clear();
@@ -633,5 +963,78 @@ mod tests {
         app.insert_char('b');
         app.insert_char('c');
         assert_eq!(app.cursor_row_col(), (1, 2));
+    }
+
+    #[test]
+    fn paste_completion_cache_pct_and_v03_sse_events_work_cleanly() {
+        let mut app = AppState::new("v03");
+        app.input_tokens = 300;
+        app.cache_read_tokens = 600;
+        app.cache_write_tokens = 100;
+        assert_eq!(app.cache_hit_pct(), 60);
+
+        app.insert_str("line1\r\n/di");
+        assert_eq!(app.input_buf, "line1\n/di");
+        app.set_input("/co");
+        assert_eq!(
+            app.current_completion_trigger(),
+            Some((0, "/co".to_string()))
+        );
+        app.open_slash_completion("/co");
+        assert!(app.completion.is_some());
+        assert!(app.apply_selected_completion());
+        assert_eq!(app.input_buf, "/compact ");
+
+        app.set_input("check @src");
+        assert_eq!(
+            app.current_completion_trigger(),
+            Some((6, "@src".to_string()))
+        );
+        app.set_remote_completion(
+            6,
+            &CompleteReplyDto {
+                query: "src".into(),
+                files: vec!["src/main.mo".into()],
+                symbols: Vec::new(),
+            },
+        );
+        assert!(app.apply_selected_completion());
+        assert_eq!(app.input_buf, "check @src/main.mo ");
+
+        app.busy = true;
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.approval.requested".into()),
+            data: r#"{"approval_id":"a1","tool_name":"shell","risk_level":"high","risk_reason":"run ls","args_preview":"{}"}"#.into(),
+        });
+        assert!(!app.busy);
+        assert_eq!(
+            app.pending_approval
+                .as_ref()
+                .map(|m| m.approval_id.as_str()),
+            Some("a1")
+        );
+
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.approval.decided".into()),
+            data: r#"{"approval_id":"a1","decision":"allowed_once","tool_name":"shell"}"#.into(),
+        });
+        assert!(app.pending_approval.is_none());
+
+        app.busy = true;
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.turn.cancelling".into()),
+            data: "{}".into(),
+        });
+        assert!(app.cancelling);
+        app.apply_sse_frame(&SseFrame {
+            id: None,
+            event: Some("mosh.turn.cancelled".into()),
+            data: "{}".into(),
+        });
+        assert!(!app.busy);
+        assert!(!app.cancelling);
     }
 }

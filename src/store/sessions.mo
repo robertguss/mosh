@@ -15,7 +15,9 @@ store_blob,
 get_blob,
 search_blobs,
 save_folio,
-list_folios
+list_folios,
+save_fold_cursor,
+get_fold_cursor
 use Json
 use Modb.Fts
 use Modb.Ledger{Db, LedgerError, WriteMeta}
@@ -23,6 +25,7 @@ use Modb.Table{TableError}
 use Store.Schema
 use Types{
   CostBreakdown,
+  FoldCursorRec,
   FolioEntry,
   OffloadedBlob,
   SessionConfig,
@@ -370,4 +373,33 @@ fn list_folios(db: Db, session_id: Text) : Result(List(FolioEntry), SessionStore
     session_id
   ).map_error(fn(e) SessTableErr(e) end)
   Ok(rows.map(fn(p) p.1 end))
+end
+
+fn save_fold_cursor(db: Db, rec: FoldCursorRec, now: Time) : Result(Db, SessionStoreError)
+  meta = WriteMeta(
+    principal: "mosh:folio",
+    action: "save_fold_cursor",
+    reason: "fold cursor #{rec.session_id} msg<=#{rec.folded_up_to_msg_seq}",
+    at: now
+  )
+  Ledger.transact(
+    db,
+    meta,
+    "fold cursor #{rec.session_id}",
+    Json.Object({
+      "session_id": Json.String(rec.session_id),
+      "msg_seq": Json.int(rec.folded_up_to_msg_seq)
+    }),
+    fn(e) SessLedgerErr(e) end,
+    fn(tx)
+      t1 = try Table.put(tx, Schema.fold_cursors_table(), rec.session_id, rec)
+      Ok((t1, Unit))
+    end
+  ).map(fn(p) p.0 end)
+end
+
+fn get_fold_cursor(db: Db, session_id: Text) : Result(Option(FoldCursorRec), SessionStoreError)
+  Table.get(Ledger.store(db), Schema.fold_cursors_table(), session_id).map_error(
+    fn(e) SessTableErr(e) end
+  )
 end

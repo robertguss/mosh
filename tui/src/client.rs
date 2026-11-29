@@ -117,12 +117,24 @@ pub struct SessionMessageDto {
     pub msg: TurnMessageDto,
 }
 
-/// Response returned by `POST /api/sessions/:id/run`.
+/// Pending approval details returned inline when `outcome == "paused_approval"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunApprovalInfo {
+    /// Approval request identifier (`appr_...`).
+    pub approval_id: String,
+    /// Name of the gated tool (`shell`, `edit`, `world`, `mcp`).
+    pub tool_name: String,
+    /// Human-readable description of the gated operation.
+    #[serde(default)]
+    pub risk_reason: String,
+}
+
+/// Response returned by `POST /api/sessions/:id/run` and `POST /api/sessions/:id/approvals/:aid`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunTurnReply {
     /// Session identifier.
     pub session_id: String,
-    /// Outcome tag (`finished`, `continued`, `stopped_budget`, `blocked_security`, `paused_discovery`, `failed`).
+    /// Outcome tag (`finished`, `continued`, `stopped_budget`, `blocked_security`, `paused_discovery`, `paused_approval`, `cancelled`, `failed`).
     pub outcome: String,
     /// Final assistant reply text when `outcome == "finished"`.
     #[serde(default)]
@@ -130,9 +142,361 @@ pub struct RunTurnReply {
     /// Optional failure or stop explanation.
     #[serde(default)]
     pub error: Option<String>,
+    /// Inline approval request details when `outcome == "paused_approval"`.
+    #[serde(default)]
+    pub approval: Option<RunApprovalInfo>,
+    /// Cumulative USD spent on the session as exact decimal string.
+    #[serde(default)]
+    pub spent_usd: String,
     /// Updated session metadata snapshot.
     #[serde(default)]
     pub session: Option<SessionSummary>,
+}
+
+/// Pending or decided tool confirmation record returned by `/api/sessions/:id/approvals`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingApprovalDto {
+    /// Approval identifier.
+    pub id: String,
+    /// Owning session identifier.
+    pub session_id: String,
+    /// LLM tool call identifier.
+    pub call_id: String,
+    /// Gated tool name.
+    pub tool_name: String,
+    /// Raw tool arguments JSON string.
+    #[serde(default)]
+    pub args_json: String,
+    /// Risk severity tier (`medium`, `high`).
+    #[serde(default)]
+    pub risk_level: String,
+    /// Human-readable confirmation summary.
+    #[serde(default)]
+    pub risk_reason: String,
+    /// Decision status (`pending`, `allowed_once`, `allowed_session`, `denied`).
+    #[serde(default)]
+    pub status: String,
+    /// ISO-8601 creation timestamp.
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Response payload returned by `GET /api/sessions/:id/approvals`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalsListReply {
+    /// Session identifier.
+    pub session_id: String,
+    /// Count of approvals currently awaiting user decision.
+    #[serde(default)]
+    pub pending_count: usize,
+    /// All recorded approvals for the session.
+    #[serde(default)]
+    pub approvals: Vec<PendingApprovalDto>,
+}
+
+/// Response returned by `POST /api/sessions/:id/cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CancelReply {
+    /// Session identifier.
+    pub session_id: String,
+    /// Whether cooperative cancellation flag was armed.
+    #[serde(default)]
+    pub cancelling: bool,
+}
+
+/// Response returned by `POST /api/sessions/:id/fold`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoldReply {
+    /// Session identifier.
+    pub session_id: String,
+    /// Whether at least one span was compacted.
+    #[serde(default)]
+    pub folded: bool,
+    /// Generated `Folio` identifier when `folded == true`.
+    #[serde(default)]
+    pub folio_id: Option<String>,
+    /// Folded message sequence watermark.
+    #[serde(default)]
+    pub msg_seq: Option<i64>,
+    /// Whether untrusted-content warning bit was preserved.
+    #[serde(default)]
+    pub preserved_taint: Option<bool>,
+    /// Active message count remaining after folding.
+    #[serde(default)]
+    pub active_messages: Option<i64>,
+    /// Informational message when `folded == false`.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Exact 128-bit USD cost & KV cache savings breakdown returned by `GET /api/sessions/:id/cost`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CostBreakdownDto {
+    /// Session identifier.
+    pub session_id: String,
+    /// Active root model identifier.
+    #[serde(default)]
+    pub model_id: String,
+    /// Cumulative uncached input tokens.
+    #[serde(default)]
+    pub input_tokens: i64,
+    /// Cumulative output tokens.
+    #[serde(default)]
+    pub output_tokens: i64,
+    /// Cumulative cache-read tokens.
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    /// Cumulative cache-write tokens.
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    /// Cache hit percentage formatted as decimal string.
+    #[serde(default)]
+    pub cache_hit_ratio_pct: String,
+    /// USD spent on uncached input tokens.
+    #[serde(default)]
+    pub input_usd: String,
+    /// USD spent on output tokens.
+    #[serde(default)]
+    pub output_usd: String,
+    /// USD spent on cached-read tokens.
+    #[serde(default)]
+    pub cache_read_usd: String,
+    /// USD spent on cached-write tokens.
+    #[serde(default)]
+    pub cache_write_usd: String,
+    /// Total cumulative USD spent (including sub-LM calls).
+    #[serde(default)]
+    pub total_usd: String,
+    /// USD spent on Mo-RLM sub-LM queries.
+    #[serde(default)]
+    pub rlm_cost_usd: String,
+    /// Estimated USD saved from prompt caching.
+    #[serde(default)]
+    pub estimated_cache_savings_usd: String,
+    /// Number of folded `Context.Folio` spans recorded.
+    #[serde(default)]
+    pub folded_spans_count: i64,
+}
+
+/// Unified diff response returned by `GET /api/sessions/:id/checkpoints/:cp_id/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointDiffDto {
+    /// Session identifier.
+    pub session_id: String,
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Workspace-relative file path.
+    pub file_path: String,
+    /// Whether on-disk content matches the pre-edit snapshot.
+    #[serde(default)]
+    pub clean: bool,
+    /// Rendered unified diff string.
+    #[serde(default)]
+    pub diff: String,
+}
+
+/// Git working-tree summary returned by `GET /api/git/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitStatusDto {
+    /// Whether `git status` exited cleanly.
+    #[serde(default)]
+    pub ok: bool,
+    /// Compact branch + status text.
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Git unified diff returned by `GET /api/git/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitDiffDto {
+    /// Whether cached/staged diff was requested.
+    #[serde(default)]
+    pub staged: bool,
+    /// Unified diff text.
+    #[serde(default)]
+    pub diff: String,
+}
+
+/// Indexed symbol match returned inside `GET /api/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompleteSymbolDto {
+    /// Symbol identifier.
+    pub name: String,
+    /// Declaring file path.
+    pub file: String,
+    /// 1-based start line.
+    #[serde(default)]
+    pub line: i64,
+    /// Symbol kind (`fn`, `struct`, `enum`, ...).
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// Fuzzy file + symbol completion response returned by `GET /api/complete?q=...`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompleteReplyDto {
+    /// Echoed completion prefix query.
+    #[serde(default)]
+    pub query: String,
+    /// Matching indexed workspace file paths.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Matching indexed symbols.
+    #[serde(default)]
+    pub symbols: Vec<CompleteSymbolDto>,
+}
+
+/// Configured MCP server status entry returned by `GET /api/mcp/servers`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerDto {
+    /// Server key inside `.mosh/mcp.json`.
+    pub id: String,
+    /// Transport (`http` or `stdio`).
+    #[serde(default)]
+    pub transport: String,
+    /// Whether SHA-256 manifest pin is approved.
+    #[serde(default)]
+    pub approved: bool,
+    /// Pinned SHA-256 manifest hex digest (empty if unpinned).
+    #[serde(default)]
+    pub manifest_sha256: String,
+    /// Tool names present in the pinned manifest.
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+}
+
+/// Response returned by `GET /api/mcp/servers`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServersReply {
+    /// Server status entries.
+    #[serde(default)]
+    pub servers: Vec<McpServerDto>,
+}
+
+fn deserialize_decimal_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok("0".to_string()),
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        other => Ok(other.to_string()),
+    }
+}
+
+/// One branch inside a coordinated `/speculate` experiment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeculationBranchDto {
+    /// Isolated world identifier (`spec_..._bN`).
+    pub world_id: String,
+    /// Short branch label (`approach-1`, `approach-2`, ...).
+    #[serde(default)]
+    pub label: String,
+    /// Branch-specific prompt instruction hint.
+    #[serde(default)]
+    pub prompt_hint: String,
+    /// Current branch lifecycle status (`open`, `running`, `passed`, `failed_verify`, `landed`, `dropped`, `failed`).
+    #[serde(default)]
+    pub status: String,
+    /// Whether automated Uniform verification passed after running.
+    #[serde(default, rename = "verify_passed?", alias = "verify_passed")]
+    pub verify_passed: bool,
+    /// Compact summary of touched files.
+    #[serde(default)]
+    pub diff_summary: String,
+    /// USD spent executing this branch.
+    #[serde(default, deserialize_with = "deserialize_decimal_string")]
+    pub spent_usd: String,
+    /// Last update timestamp string.
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Coordinated multi-branch `/speculate` experiment record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeculationDto {
+    /// Speculation identifier (`spec_...`).
+    pub id: String,
+    /// Owning session identifier.
+    pub session_id: String,
+    /// Shared experimentation task prompt.
+    #[serde(default)]
+    pub prompt: String,
+    /// Branch workspaces participating in this speculation.
+    #[serde(default)]
+    pub branches: Vec<SpeculationBranchDto>,
+    /// Landed winning world ID when `status == "landed"`.
+    #[serde(default)]
+    pub winner_world_id: Option<String>,
+    /// Lifecycle status (`open`, `landed`, `dropped`).
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Response returned by `GET /api/sessions/:id/speculations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeculationsListReply {
+    /// Session identifier.
+    #[serde(default)]
+    pub session_id: String,
+    /// Speculation experiments for this session.
+    #[serde(default)]
+    pub speculations: Vec<SpeculationDto>,
+}
+
+/// Response returned by `POST /api/worlds/:id/run`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunWorldReply {
+    /// Owning speculation identifier.
+    pub spec_id: String,
+    /// Branch world identifier.
+    pub world_id: String,
+    /// Resulting branch status (`passed`, `failed_verify`, `cancelled`, `failed`).
+    #[serde(default)]
+    pub status: String,
+    /// Whether Uniform checks passed in the isolated branch.
+    #[serde(default)]
+    pub verify_passed: bool,
+    /// Compact diff summary.
+    #[serde(default)]
+    pub diff_summary: String,
+    /// USD spent inside this branch.
+    #[serde(default, deserialize_with = "deserialize_decimal_string")]
+    pub spent_usd: String,
+    /// Updated full speculation snapshot.
+    #[serde(default)]
+    pub speculation: Option<SpeculationDto>,
+}
+
+/// Speculative world diff response returned by `GET /api/worlds/:id/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorldDiffDto {
+    /// World identifier.
+    pub world_id: String,
+    /// Compact summary header.
+    #[serde(default)]
+    pub summary: String,
+    /// Rendered unified diff across changed files.
+    #[serde(default)]
+    pub diff: String,
+}
+
+/// Result returned by `POST /api/worlds/:id/land`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandWorldReply {
+    /// Landed world identifier.
+    pub world_id: String,
+    /// Owning speculation identifier if landed via speculation.
+    #[serde(default)]
+    pub spec_id: Option<String>,
+    /// Final status (`landed`).
+    #[serde(default)]
+    pub status: String,
+    /// Workspace-relative file paths updated/created/deleted on land.
+    #[serde(default)]
+    pub touched: Vec<String>,
 }
 
 /// Turn event item returned by `/api/sessions/:id/events`.
@@ -513,10 +877,25 @@ impl DaemonClient {
         sender: &str,
         body: &str,
     ) -> Result<RunTurnReply, MoshError> {
+        self.run_turn_with_options(session_id, kind, sender, body, 8, false)
+    }
+
+    /// Executes one multi-step agent turn with explicit `max_steps` and `--yes` `auto_approve`.
+    pub fn run_turn_with_options(
+        &self,
+        session_id: &str,
+        kind: &str,
+        sender: &str,
+        body: &str,
+        max_steps: i64,
+        auto_approve: bool,
+    ) -> Result<RunTurnReply, MoshError> {
         let payload = serde_json::json!({
             "kind": kind,
             "sender": sender,
             "body": body,
+            "max_steps": max_steps,
+            "auto_approve": auto_approve,
         })
         .to_string();
         let raw = self.request_with_timeout(
@@ -524,6 +903,214 @@ impl DaemonClient {
             &format!("/api/sessions/{session_id}/run"),
             Some(&payload),
             Duration::from_secs(180),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Requests cooperative lock-free turn cancellation via `POST /api/sessions/:id/cancel`.
+    pub fn cancel_session(&self, session_id: &str) -> Result<CancelReply, MoshError> {
+        let raw = self.request(
+            "POST",
+            &format!("/api/sessions/{session_id}/cancel"),
+            Some("{}"),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lists approval records for a session via `GET /api/sessions/:id/approvals`.
+    pub fn list_approvals(&self, session_id: &str) -> Result<ApprovalsListReply, MoshError> {
+        let raw = self.request(
+            "GET",
+            &format!("/api/sessions/{session_id}/approvals"),
+            None,
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Records an approval decision (`allow_once`, `allow_session`, `deny`) and resumes turn execution.
+    pub fn decide_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        decision: &str,
+        auto_approve: bool,
+        max_steps: i64,
+    ) -> Result<RunTurnReply, MoshError> {
+        let payload = serde_json::json!({
+            "decision": decision,
+            "approver": "owner",
+            "auto_approve": auto_approve,
+            "max_steps": max_steps,
+        })
+        .to_string();
+        let raw = self.request_with_timeout(
+            "POST",
+            &format!("/api/sessions/{session_id}/approvals/{approval_id}"),
+            Some(&payload),
+            Duration::from_secs(180),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Forces deterministic 0-LLM `Context.Folio` folding via `POST /api/sessions/:id/fold`.
+    pub fn fold_session(
+        &self,
+        session_id: &str,
+        keep_tail_turns: i64,
+    ) -> Result<FoldReply, MoshError> {
+        let payload = serde_json::json!({ "keep_tail_turns": keep_tail_turns }).to_string();
+        let raw = self.request(
+            "POST",
+            &format!("/api/sessions/{session_id}/fold"),
+            Some(&payload),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Fetches exact 128-bit USD cost & cache savings breakdown via `GET /api/sessions/:id/cost`.
+    pub fn session_cost(&self, session_id: &str) -> Result<CostBreakdownDto, MoshError> {
+        let raw = self.request("GET", &format!("/api/sessions/{session_id}/cost"), None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Fetches rendered unified diff against a Tier-1 checkpoint (`"latest"` or explicit ID).
+    pub fn checkpoint_diff(
+        &self,
+        session_id: &str,
+        cp_id: &str,
+    ) -> Result<CheckpointDiffDto, MoshError> {
+        let raw = self.request(
+            "GET",
+            &format!("/api/sessions/{session_id}/checkpoints/{cp_id}/diff"),
+            None,
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Fetches git working tree status via `GET /api/git/status`.
+    pub fn git_status(&self) -> Result<GitStatusDto, MoshError> {
+        let raw = self.request("GET", "/api/git/status", None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Fetches unstaged or staged git unified diff via `GET /api/git/diff?staged=...`.
+    pub fn git_diff(&self, staged: bool) -> Result<GitDiffDto, MoshError> {
+        let flag = if staged { "true" } else { "false" };
+        let raw = self.request("GET", &format!("/api/git/diff?staged={flag}"), None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Queries Recon-in-MoDB `@file` and `@symbol` fuzzy completions via `GET /api/complete`.
+    pub fn complete_query(&self, query: &str) -> Result<CompleteReplyDto, MoshError> {
+        let encoded = encode_query_component(query);
+        let raw = self.request("GET", &format!("/api/complete?q={encoded}"), None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lists configured `.mosh/mcp.json` servers & SHA-256 pin state via `GET /api/mcp/servers`.
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerDto>, MoshError> {
+        let raw = self.request("GET", "/api/mcp/servers", None)?;
+        let rep: McpServersReply = serde_json::from_str(&raw)?;
+        Ok(rep.servers)
+    }
+
+    /// Approves & SHA-256 pins a configured MCP server via `POST /api/mcp/approve`.
+    pub fn approve_mcp_server(&self, server_id: &str) -> Result<Value, MoshError> {
+        let payload = serde_json::json!({
+            "server_id": server_id,
+            "principal": "owner",
+        })
+        .to_string();
+        let raw = self.request("POST", "/api/mcp/approve", Some(&payload))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Creates a multi-branch parallel `/speculate` experiment via `POST /api/sessions/:id/speculate`.
+    pub fn create_speculation(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        labels: &[String],
+    ) -> Result<SpeculationDto, MoshError> {
+        let payload = serde_json::json!({
+            "prompt": prompt,
+            "labels": labels,
+        })
+        .to_string();
+        let raw = self.request(
+            "POST",
+            &format!("/api/sessions/{session_id}/speculate"),
+            Some(&payload),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lists speculation experiments for a session via `GET /api/sessions/:id/speculations`.
+    pub fn list_speculations(&self, session_id: &str) -> Result<Vec<SpeculationDto>, MoshError> {
+        let raw = self.request(
+            "GET",
+            &format!("/api/sessions/{session_id}/speculations"),
+            None,
+        )?;
+        let rep: SpeculationsListReply = serde_json::from_str(&raw)?;
+        Ok(rep.speculations)
+    }
+
+    /// Executes an isolated agent turn inside a speculative world branch via `POST /api/worlds/:id/run`.
+    pub fn run_world_turn(
+        &self,
+        world_id: &str,
+        spec_id: &str,
+        prompt: Option<&str>,
+        max_steps: i64,
+    ) -> Result<RunWorldReply, MoshError> {
+        let mut obj = serde_json::json!({
+            "spec_id": spec_id,
+            "max_steps": max_steps,
+        });
+        if let Some(p) = prompt
+            && !p.trim().is_empty()
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("prompt".to_string(), Value::String(p.trim().to_string()));
+        }
+        let raw = self.request_with_timeout(
+            "POST",
+            &format!("/api/worlds/{world_id}/run"),
+            Some(&obj.to_string()),
+            Duration::from_secs(240),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Fetches rendered diff summary and unified diff for a speculative world via `GET /api/worlds/:id/diff`.
+    pub fn world_diff(&self, world_id: &str) -> Result<WorldDiffDto, MoshError> {
+        let raw = self.request("GET", &format!("/api/worlds/{world_id}/diff"), None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Lands a speculative world (and drops sibling branches when `spec_id` is present).
+    pub fn land_world_winner(
+        &self,
+        world_id: &str,
+        spec_id: Option<&str>,
+        force: bool,
+    ) -> Result<LandWorldReply, MoshError> {
+        let mut obj = serde_json::json!({
+            "principal": "owner",
+            "reason": format!("land winner {world_id}"),
+            "force": force,
+        });
+        if let Some(sid) = spec_id
+            && !sid.trim().is_empty()
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("spec_id".to_string(), Value::String(sid.trim().to_string()));
+        }
+        let raw = self.request(
+            "POST",
+            &format!("/api/worlds/{world_id}/land"),
+            Some(&obj.to_string()),
         )?;
         Ok(serde_json::from_str(&raw)?)
     }
@@ -814,6 +1401,26 @@ fn decode_chunked_body(raw: &str) -> Result<String, MoshError> {
     Ok(out)
 }
 
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(*byte));
+        } else {
+            out.push('%');
+            let hi = (byte >> 4) & 0x0f;
+            let lo = byte & 0x0f;
+            let to_hex = |n: u8| match n {
+                0..=9 => char::from(b'0' + n),
+                _ => char::from(b'A' + (n - 10)),
+            };
+            out.push(to_hex(hi));
+            out.push(to_hex(lo));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -1021,6 +1628,92 @@ mod tests {
             assert!(saw_first);
             assert!(saw_second);
         });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn v03_endpoints_roundtrip_and_deserialize_mo_speculation_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for stream_res in listener.incoming().take(5) {
+                let mut stream = stream_res.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let txt = String::from_utf8_lossy(&raw);
+                    if let Some((head, bpart)) = txt.split_once("\r\n\r\n") {
+                        let clen: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if bpart.len() >= clen {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("POST /api/sessions/s1/cancel") {
+                    r#"{"session_id":"s1","cancelling":true}"#.to_string()
+                } else if first.starts_with("POST /api/sessions/s1/run") {
+                    r#"{"session_id":"s1","outcome":"paused_approval","reply":"","error":null,"approval":{"approval_id":"appr_1","tool_name":"shell","risk_reason":"Execute shell command: echo hi"},"spent_usd":"0.001"}"#.to_string()
+                } else if first.starts_with("GET /api/sessions/s1/cost") {
+                    r#"{"session_id":"s1","model_id":"claude-sonnet-4-5","input_tokens":500,"output_tokens":40,"cache_read_tokens":400,"cache_write_tokens":100,"cache_hit_ratio_pct":"40.0","input_usd":"0.001","output_usd":"0.001","cache_read_usd":"0.0001","cache_write_usd":"0.0004","total_usd":"0.0025","rlm_cost_usd":"0","estimated_cache_savings_usd":"0.001","folded_spans_count":1}"#.to_string()
+                } else if first.starts_with("GET /api/complete?q=src%2Fmain%20fn") {
+                    r#"{"query":"src/main fn","files":["src/main.mo"],"symbols":[{"name":"router","file":"src/main.mo","line":10,"kind":"fn"}]}"#.to_string()
+                } else {
+                    r#"{"id":"spec_1","session_id":"s1","prompt":"fix","branches":[{"world_id":"spec_1_b1","label":"a","prompt_hint":"h","status":"passed","verify_passed?":true,"diff_summary":"1 file","spent_usd":"0.02","updated_at":"2026-11-29T00:00:00Z"}],"winner_world_id":null,"status":"open"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let c = client.cancel_session("s1").unwrap();
+        assert!(c.cancelling);
+
+        let run = client
+            .run_turn_with_options("s1", "queue", "cli", "run echo", 4, true)
+            .unwrap();
+        assert_eq!(run.outcome, "paused_approval");
+        assert_eq!(
+            run.approval.as_ref().map(|a| a.approval_id.as_str()),
+            Some("appr_1")
+        );
+
+        let cost = client.session_cost("s1").unwrap();
+        assert_eq!(cost.cache_hit_ratio_pct, "40.0");
+        assert_eq!(cost.folded_spans_count, 1);
+
+        let comp = client.complete_query("src/main fn").unwrap();
+        assert_eq!(comp.files, vec!["src/main.mo"]);
+        assert_eq!(comp.symbols[0].name, "router");
+
+        let spec = client
+            .create_speculation("s1", "fix", &["a".to_string()])
+            .unwrap();
+        assert_eq!(spec.branches.len(), 1);
+        assert!(spec.branches[0].verify_passed);
+        assert_eq!(spec.branches[0].spent_usd, "0.02");
         server.join().unwrap();
     }
 }

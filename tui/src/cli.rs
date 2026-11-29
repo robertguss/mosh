@@ -29,6 +29,10 @@ pub struct CliArgs {
     #[arg(long, default_value = "anthropic")]
     pub provider: String,
 
+    /// Auto-approve interactive tool confirmation prompts (hard security checks remain enforced).
+    #[arg(short = 'y', long = "yes")]
+    pub auto_approve: bool,
+
     /// Optional subcommand (omit `mosh` to launch interactive chat, or pass `-p "..."`).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -90,8 +94,55 @@ pub enum Command {
     },
     /// List active speculative worlds and claims.
     Worlds,
+    /// Run N isolated speculative branches in parallel across `mo serve` workers.
+    Speculate {
+        /// Target session identifier whose config/workspace guides the speculation.
+        #[arg(long, default_value = "default")]
+        session_id: String,
+        /// Number of parallel isolated branches (`2..=4`).
+        #[arg(short = 'n', long, default_value_t = 2)]
+        branches: usize,
+        /// Automatically land the first branch whose Uniform verification passes.
+        #[arg(long)]
+        land_winner: bool,
+        /// Experiment task prompt words.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
     /// Check local runtime toolchain & API credential readiness.
     Doctor,
+    /// Internal stdio LSP JSON-RPC bridge invoked by Mosh `Uniforms.Lsp`.
+    #[command(name = "_lsp-query", hide = true)]
+    InternalLspQuery {
+        #[arg(long, default_value = ".")]
+        root: String,
+        #[arg(long)]
+        file: String,
+        #[arg(long, default_value = "diagnostics")]
+        method: String,
+        #[arg(long, default_value_t = 0)]
+        line: u32,
+        #[arg(long = "char", default_value_t = 0)]
+        character: u32,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Internal secret-stripped stdio MCP RPC bridge invoked by Mosh `Runner.McpClient`.
+    #[command(name = "_mcp-stdio", hide = true)]
+    InternalMcpStdio {
+        #[arg(long, default_value = "tools/list")]
+        method: String,
+        #[arg(long)]
+        tool: Option<String>,
+        #[arg(long = "args-json", default_value = "{}")]
+        args_json: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long = "env")]
+        env_pairs: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[cfg(test)]
@@ -149,5 +200,33 @@ mod tests {
 
         let ori = CliArgs::parse_from(["mosh", "orient", "--refresh"]);
         assert_eq!(ori.command, Some(Command::Orient { refresh: true }));
+
+        let yes_spec = CliArgs::parse_from([
+            "mosh",
+            "--yes",
+            "speculate",
+            "--session-id",
+            "s1",
+            "-n",
+            "3",
+            "--land-winner",
+            "implement",
+            "fast",
+            "sort",
+        ]);
+        assert!(yes_spec.auto_approve);
+        assert_eq!(
+            yes_spec.command,
+            Some(Command::Speculate {
+                session_id: "s1".to_string(),
+                branches: 3,
+                land_winner: true,
+                prompt: vec![
+                    "implement".to_string(),
+                    "fast".to_string(),
+                    "sort".to_string()
+                ],
+            })
+        );
     }
 }

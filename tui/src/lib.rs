@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod bridge;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -10,7 +11,7 @@ pub mod ui;
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -60,6 +61,7 @@ fn execute_sync_turn(
     model: &str,
     prompt: &str,
     auto_index: bool,
+    auto_approve: bool,
 ) -> Result<(), MoshError> {
     if auto_index {
         let _ = http.trigger_index(500);
@@ -177,7 +179,39 @@ fn execute_sync_turn(
         thread::sleep(Duration::from_millis(10));
     }
 
-    let reply_res = http.run_turn(session_id, "queue", "cli", prompt);
+    let mut reply_res =
+        http.run_turn_with_options(session_id, "queue", "cli", prompt, 8, auto_approve);
+    while let Ok(ref rep) = reply_res
+        && rep.outcome == "paused_approval"
+    {
+        let Some(ref info) = rep.approval else {
+            break;
+        };
+        if !io::stdin().is_terminal() {
+            stop.store(true, Ordering::Relaxed);
+            turn_done.store(true, Ordering::Relaxed);
+            let _ = sse_handle.join();
+            let _ = print_handle.join();
+            return Err(MoshError::CheckFailed(format!(
+                "approval required for {} ({}) — id={}, re-run with `--yes` or POST /api/sessions/{session_id}/approvals/{}",
+                info.tool_name, info.risk_reason, info.approval_id, info.approval_id
+            )));
+        }
+        eprint!(
+            "\n[Approval Required | tool={} | id={}]\n  Reason: {}\n  Allow? [y] once / [a] always this session / [n] deny: ",
+            info.tool_name, info.approval_id, info.risk_reason
+        );
+        io::stderr().flush()?;
+        let mut choice = String::new();
+        io::stdin().lock().read_line(&mut choice)?;
+        let decision = match choice.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" | "once" => "allow_once",
+            "a" | "always" | "session" => "allow_session",
+            _ => "deny",
+        };
+        reply_res = http.decide_approval(session_id, &info.approval_id, decision, auto_approve, 8);
+    }
+
     if reply_res.is_ok() {
         let flush_deadline = Instant::now() + Duration::from_millis(150);
         while !turn_done.load(Ordering::Relaxed) && Instant::now() < flush_deadline {
@@ -212,6 +246,96 @@ fn execute_sync_turn(
     Ok(())
 }
 
+struct SpeculateRequest<'a> {
+    session_id: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    branches: usize,
+    land_winner: bool,
+    prompt_words: &'a [String],
+    auto_index: bool,
+}
+
+fn execute_speculate(
+    http: &client::DaemonClient,
+    req: &SpeculateRequest<'_>,
+) -> Result<(), MoshError> {
+    if req.auto_index {
+        let _ = http.trigger_index(500);
+    }
+    http.ensure_session_with_model(req.session_id, req.session_id, req.provider, req.model)?;
+    let n = req.branches.clamp(2, 4);
+    let labels: Vec<String> = (1..=n).map(|i| format!("approach-{i}")).collect();
+    let prompt = req.prompt_words.join(" ");
+    let spec = http.create_speculation(req.session_id, &prompt, &labels)?;
+    eprintln!(
+        "[speculate {} | branches={} | running in parallel across mo serve workers]",
+        spec.id,
+        spec.branches.len()
+    );
+
+    let mut run_results: Vec<Result<client::RunWorldReply, MoshError>> =
+        Vec::with_capacity(spec.branches.len());
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for br in &spec.branches {
+            let c = http.clone();
+            let wid = br.world_id.clone();
+            let sid = spec.id.clone();
+            handles.push(scope.spawn(move || c.run_world_turn(&wid, &sid, None, 6)));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(r) => run_results.push(r),
+                Err(_) => run_results.push(Err(MoshError::CheckFailed(
+                    "speculation branch thread panicked".into(),
+                ))),
+            }
+        }
+    });
+
+    for res in &run_results {
+        if let Err(e) = res {
+            eprintln!("  [branch error] {e}");
+        }
+    }
+
+    let final_spec = http
+        .list_speculations(req.session_id)?
+        .into_iter()
+        .find(|s| s.id == spec.id)
+        .unwrap_or(spec);
+
+    for br in &final_spec.branches {
+        let badge = if br.verify_passed { "PASS" } else { "FAIL" };
+        println!(
+            "{} ({}) | status={} | verify={} | ${} | {}",
+            br.world_id, br.label, br.status, badge, br.spent_usd, br.diff_summary
+        );
+    }
+
+    if req.land_winner {
+        if let Some(winner) = final_spec
+            .branches
+            .iter()
+            .find(|b| b.verify_passed || b.status == "passed")
+        {
+            let landed = http.land_world_winner(&winner.world_id, Some(&final_spec.id), false)?;
+            println!(
+                "Landed winner {} ({} file(s): {})",
+                landed.world_id,
+                landed.touched.len(),
+                landed.touched.join(", ")
+            );
+        } else {
+            return Err(MoshError::CheckFailed(
+                "no branch passed verification; skipped --land-winner".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Executes parsed CLI command and returns clean status exit or `MoshError`.
 pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
     let cwd = Path::new(".");
@@ -232,9 +356,16 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &args.model,
                     &prompt,
                     true,
+                    args.auto_approve,
                 )
             } else {
-                ui::run_tui_loop(&url, &args.session, &args.provider, &args.model)
+                ui::run_tui_loop_with_options(
+                    &url,
+                    &args.session,
+                    &args.provider,
+                    &args.model,
+                    args.auto_approve,
+                )
             }
         }
         Some(cli::Command::Login { provider, key }) => {
@@ -329,8 +460,30 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                     &args.model,
                     &prompt,
                     managed.is_some(),
+                    args.auto_approve,
                 )
             }
+        }
+        Some(cli::Command::Speculate {
+            session_id,
+            branches,
+            land_winner,
+            prompt,
+        }) => {
+            let (url, managed) = resolve_server(args.server, cwd)?;
+            let http = client::DaemonClient::new(&url)?;
+            execute_speculate(
+                &http,
+                &SpeculateRequest {
+                    session_id: &session_id,
+                    provider: &args.provider,
+                    model: &args.model,
+                    branches,
+                    land_winner,
+                    prompt_words: &prompt,
+                    auto_index: managed.is_some(),
+                },
+            )
         }
         Some(cli::Command::Serve { port, data_dir }) => {
             let main_mo = daemon::resolve_mosh_main_mo()?;
@@ -356,6 +509,9 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
                 }
             }
             cmd.env("MOSH_INTERNAL_TOKEN", daemon::generate_internal_token());
+            if let Ok(exe) = env::current_exe() {
+                cmd.env("MOSH_BIN", exe);
+            }
             let status = cmd.status()?;
             if !status.success() {
                 return Err(MoshError::CheckFailed(format!(
@@ -366,7 +522,60 @@ pub fn execute_cli(args: cli::CliArgs) -> Result<(), MoshError> {
         }
         Some(cli::Command::Attach { session_id }) => {
             let (url, _managed) = resolve_server(args.server, cwd)?;
-            ui::run_tui_loop(&url, &session_id, &args.provider, &args.model)
+            ui::run_tui_loop_with_options(
+                &url,
+                &session_id,
+                &args.provider,
+                &args.model,
+                args.auto_approve,
+            )
+        }
+        Some(cli::Command::InternalLspQuery {
+            root,
+            file,
+            method,
+            line,
+            character,
+            command,
+        }) => {
+            let out = bridge::run_lsp_query(&bridge::LspQueryArgs {
+                root: Path::new(&root).to_path_buf(),
+                file: Path::new(&file).to_path_buf(),
+                method,
+                line,
+                character,
+                command,
+                timeout: Duration::from_secs(8),
+            })?;
+            println!("{out}");
+            Ok(())
+        }
+        Some(cli::Command::InternalMcpStdio {
+            method,
+            tool,
+            args_json,
+            cwd: child_cwd,
+            env_pairs,
+            command,
+        }) => {
+            let parsed_env: Vec<(String, String)> = env_pairs
+                .iter()
+                .filter_map(|raw| {
+                    raw.split_once('=')
+                        .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+                })
+                .collect();
+            let out = bridge::run_mcp_stdio(&bridge::McpStdioArgs {
+                method,
+                tool,
+                args_json,
+                cwd: child_cwd.map(|p| Path::new(&p).to_path_buf()),
+                env_pairs: parsed_env,
+                command,
+                timeout: Duration::from_secs(15),
+            })?;
+            println!("{out}");
+            Ok(())
         }
     }
 }

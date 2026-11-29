@@ -85,14 +85,17 @@ mosh -p "Inspect src/ and fix the failing test"
 ```
 
 Inside the interactive chat TUI:
-- Press `Enter` to send a prompt (`Shift+Enter`, `Alt+Enter`, or trailing `\` for multi-line prompts)
-- Commands: `/help`, `/sessions`, `/model <id|provider/id>`, `/undo [checkpoint]`, `/steer <note>`, `/index`, `/refresh`, `/web`, `/clear`, `/quit`
+- Press `Enter` to send a prompt (`Shift+Enter`, `Alt+Enter`, or trailing `\` for multi-line prompts; bracketed multi-line paste supported)
+- **Live Turn Control & Approvals:** Press `Esc` or `Ctrl+C` while running to cooperatively cancel mid-stream; type `/steer <note>` even while a turn is active; interactive confirmation modal (`y`/`a`/`n`) gates `shell`, `edit(delete)`, `world(land)`, and `mcp(call)` unless `--yes` is passed (security/jail/taint checks are never bypassed)
+- **Autocomplete & Commands:** `/` slash and `@file`/`@symbol` popup (`Tab` to accept); `/diff [cp|staged|git]`, `/status`, `/compact`, `/cost`, `/speculate <task>`, `/mcp`, `/help`, `/sessions`, `/model <id|provider/id>`, `/undo [cp]`, `/steer <note>`, `/index`, `/refresh`, `/web`, `/clear`, `/quit`
 - Input editing: `Left`/`Right`/`Home`/`End`/`Ctrl+A`/`Ctrl+E`/`Ctrl+W`/`Ctrl+U` + `Up`/`Down` prompt history
-- Worlds panel (`Tab` to `3. Worlds`): `Up`/`Down` select, `l` Land, `d` Drop; `PageUp`/`PageDown` scroll Chat; `Esc` / `Ctrl+C` exit
+- Worlds panel (`Tab` to `3. Worlds`): `Up`/`Down` select, `v`/`Enter` view diff modal, `l` Land, `d` Drop; `PageUp`/`PageDown` scroll Chat; `Esc` / `Ctrl+C` exit
 
 Optional standalone daemon & utility commands:
 
 ```bash
+mosh --yes -p "..."                       # One-shot turn with interactive gates auto-approved (hard security checks stay enforced)
+mosh speculate --branches 2 --land-winner "refactor parse module"  # Run parallel speculative branches & land verified winner
 mosh doctor                               # Check toolchain binaries & saved credentials
 mosh serve --port 7700 --data .           # Keep daemon + Arvo Web UI running at http://127.0.0.1:7700/app
 mosh orient --refresh                     # Refresh Recon-in-MoDB index and print PEEK map
@@ -130,15 +133,26 @@ npm run build
 | `GET /api/sessions/:id/events` | `ReadFiles`-only | Lists persisted session `TurnEvent` records |
 | `GET /api/sessions/:id/messages` | `ReadFiles`-only | Lists persisted session `TurnMessage` history |
 | `GET /api/sessions/:id/stream` | `ReadFiles`-only | Live chunked WHATWG SSE stream (`mosh.token.delta`, `mosh.tool.*`, `mosh.turn`) honoring `Last-Event-ID` |
-| `POST /api/sessions/:id/inbox` | `Files` | Enqueues `steer` or `queue` prompt and emits `mosh.inbox` SSE |
-| `POST /api/sessions/:id/run` | `Files` + `Network` + `Env` | Executes multi-step agent turn synchronously & streams live SSE deltas |
+| `POST /api/sessions/:id/inbox` | `Files` | Advisory-locked `steer` or `queue` prompt enqueue (`mosh.inbox` SSE) |
+| `POST /api/sessions/:id/run` | `Files` + `Network` + `Env` | Synchronous multi-step turn supporting `WaitingApproval` pause & lock-free cancel |
+| `POST /api/sessions/:id/cancel` | `Files` | Writes lock-free cancellation signal checked mid-stream (`mosh.turn.cancelling`) |
+| `GET /api/sessions/:id/approvals` | `ReadFiles`-only | Lists pending and decided tool confirmation requests |
+| `POST /api/sessions/:id/approvals/:aid` | `Files` + `Network` + `Env` | Records `allow_once` / `allow_session` / `deny` and resumes turn execution |
+| `POST /api/sessions/:id/fold` | `Files` | Deterministic turn-boundary 0-LLM `Context.Folio` compaction (`/compact`) |
+| `GET /api/sessions/:id/cost` | `ReadFiles`-only | Exact 128-bit USD breakdown, cache hit %, and estimated cache savings |
+| `GET /api/sessions/:id/checkpoints/:cp_id/diff` | `ReadFiles`-only | Renders unified diff against Tier-1 checkpoint (`latest` or ID) |
+| `GET /api/git/status`, `/api/git/diff` | `Command` | Working tree summary and unstaged/staged unified diffs |
+| `GET /api/complete?q=...` | `ReadFiles`-only | Fuzzy Recon-in-MoDB `@file` and `@symbol` autocomplete |
+| `GET /api/mcp/servers`, `POST /api/mcp/approve` | `ReadFiles` / `Files`+`Network` | Lists `.mosh/mcp.json` servers and pins live manifest SHA-256 digests |
+| `POST /api/sessions/:id/speculate`, `GET .../speculations` | `Files`+`Command` / `ReadFiles` | Opens coordinated parallel isolated branches for experimentation |
+| `POST /api/worlds/:id/run`, `GET /api/worlds/:id/diff` | `Files`+`Network`+`Command` / `ReadFiles` | Runs an isolated world turn across worker threads and diffs changes |
 | `POST /internal/sse` | `Env` | Authenticated loopback-only live SSE broadcast bridge for `mo serve` workers |
 | `GET /api/worlds` | `ReadFiles`-only | Lists speculative worlds & workspace projections |
-| `POST /api/worlds/:id/land` | `Files` + `Command` | Atomically lands speculative world changes & emits `mosh.world.landed` SSE |
+| `POST /api/worlds/:id/land` | `Files` + `Command` | Atomically lands speculative world changes & drops sibling branches if speculation |
 | `POST /api/worlds/:id/drop` | `Files` + `Command` | Discards speculative world cleanly & emits `mosh.world.dropped` SSE |
 | `POST /api/extensions/approve` | `Files` | Admin/owner capability approval for hot-loaded extensions |
 | `POST /mcp` | Streamable HTTP MCP | Exposes `mosh_orient`, `mosh_impact`, `mosh_search_memory`, `mosh_worlds`, `mosh_steer` |
-| `GET /app`, `/app/recon`, `/app/worlds` | Arvo Inertia v2 | Interactive React workbench (live `EventSource`, re-index, Land/Drop, memory search) |
+| `GET /app`, `/app/recon`, `/app/worlds` | Arvo Inertia v2 | Interactive React workbench (live approvals banner, cancel, world diffs, Land Winner) |
 | `GET /app/search?q=...` | `ReadFiles`-only | Full-text MoDB BM25 Verified Memory search |
 | `GET /app/backup` | `ReadFiles`-only | Verifies full `Modb.Ledger` hash chain before streaming `state.modb` (`X-Mosh-Audit-Verified: true`) |
 
@@ -152,7 +166,7 @@ mo format $(find src tests -name '*.mo' | sort)
 mo check src/main.mo
 
 # 2. All Mo verification suites + 500-seed statechart chaos simulator
-for t in tests/test-wave1.mo tests/test-wave2.mo tests/test-wave3.mo tests/test-wave4.mo tests/test-wave5.mo tests/test-wave6.mo tests/test-sim-statechart.mo; do
+for t in tests/test-wave1.mo tests/test-wave2.mo tests/test-wave3.mo tests/test-wave4.mo tests/test-wave5.mo tests/test-wave6.mo tests/test-wave7.mo tests/test-sim-statechart.mo; do
   mo test "$t"
 done
 
