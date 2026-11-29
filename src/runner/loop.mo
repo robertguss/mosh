@@ -309,7 +309,7 @@ fn fallback_session_config() : SessionConfig
     sub_model: ModelSpec(
       provider: GeminiApi,
       base_url: "https://generativelanguage.googleapis.com",
-      model_id: "gemini-2.5-flash",
+      model_id: "gemini-3.8-flash",
       secret_env_name: "GEMINI_API_KEY",
       max_output_tokens: 2048,
       context_window: 1000000

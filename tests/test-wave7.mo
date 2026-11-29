@@ -653,6 +653,39 @@ test "turn-safe Folio folding rehydrates without splitting tool pairs, Gemini fi
   contents = g_doc.list_at("contents") or []
   # Coalesced: User, Model, single combined User functionResponse turn => 3 contents entries
   assert contents.size == 3
+
+  # Gemini 3.x thoughtSignature capture & echo + filtering thought parts from user text
+  g_acc0 = Anthropic.empty_acc()
+  g_sse = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hidden\",\"thought\":true},{\"functionCall\":{\"name\":\"symbol\",\"args\":{\"path\":\"src/a.mo\"}},\"thoughtSignature\":\"sig_abc_123\"}]},\"finishReason\":\"STOP\"}]}"
+  g_acc1 = Gemini.apply_sse_event(g_acc0, g_sse)
+  assert g_acc1.text_buf.empty?
+  assert g_acc1.tool_calls.size == 1
+  g_tc = g_acc1.tool_calls.first or ToolCall(id: "", name: "", arguments_json: "{}")
+  assert g_tc.id.contains?("|ts:sig_abc_123")
+  g_req2 = Gemini.build_request_json(
+    gemini_spec(),
+    "sys",
+    [
+      TurnMessage(
+        role: User,
+        text: "go",
+        tool_calls: [],
+        tool_result: None,
+        tainted?: false,
+        cache_control: None
+      ),
+      TurnMessage(
+        role: Assistant,
+        text: "",
+        tool_calls: [g_tc],
+        tool_result: None,
+        tainted?: false,
+        cache_control: None
+      )
+    ],
+    Tools.tool_schemas_json()
+  )
+  assert g_req2.contains?("\"thoughtSignature\":\"sig_abc_123\"")
 end
 
 test ".mosh/mcp.json live SHA-256 rug-pull / taint and Worlds.Projection overlay diff, conflict & land"

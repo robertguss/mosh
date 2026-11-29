@@ -20,6 +20,23 @@ fn append_parts(a: List(Json), b: List(Json)) : List(Json)
   out
 end
 
+fn encode_gemini_call_id(idx: Int, sig: Text) : Text
+  clean = sig.trim
+  if clean.empty?
+    "gem_call_#{idx}"
+  else
+    "gem_call_#{idx}|ts:#{clean}"
+  end
+end
+
+fn extract_thought_signature(call_id: Text) : Text
+  if call_id.contains?("|ts:")
+    call_id.split("|ts:").drop(1).join("|ts:").trim
+  else
+    ""
+  end
+end
+
 fn encode_gemini_parts(m: TurnMessage) : List(Json)
   case m.role
     System: []
@@ -34,11 +51,14 @@ fn encode_gemini_parts(m: TurnMessage) : List(Json)
           Ok(j): j
           Error(_): Json.Object({})
         end
-        parts = parts.append(
-          Json.Object({
-            "functionCall": Json.Object({"name": Json.String(tc.name), "args": args_val})
-          })
-        )
+        fc_obj = Json.Object({"name": Json.String(tc.name), "args": args_val})
+        sig = extract_thought_signature(tc.id)
+        part_obj = if sig.empty?
+          Json.Object({"functionCall": fc_obj})
+        else
+          Json.Object({"functionCall": fc_obj, "thoughtSignature": Json.String(sig)})
+        end
+        parts = parts.append(part_obj)
       end
       if parts.empty?
         parts = [Json.Object({"text": Json.String("")})]
@@ -143,10 +163,18 @@ fn apply_sse_event(acc: StreamAcc, data_json: Text) : StreamAcc
             end
             case parts_opt
               Some(parts):
+                var pending_sig = ""
                 for p in parts
-                  if p.text_at("text") is Some(t)
-                    next.text_buf = "#{next.text_buf}#{t}"
-                    next.last_delta = "#{next.last_delta}#{t}"
+                  part_sig = (
+                    p.text_at("thoughtSignature") or (p.text_at("thought_signature") or "")
+                  )
+                    .trim
+                  is_thought? = p.bool_at("thought") or false
+                  if not is_thought?
+                    if p.text_at("text") is Some(t)
+                      next.text_buf = "#{next.text_buf}#{t}"
+                      next.last_delta = "#{next.last_delta}#{t}"
+                    end
                   end
                   case p.get("functionCall")
                     Some(fc):
@@ -155,11 +183,16 @@ fn apply_sse_event(acc: StreamAcc, data_json: Text) : StreamAcc
                         Some(av): av.to_text
                         None: "{}"
                       end
-                      tc_id = "gem_call_#{next.tool_calls.size + 1}"
+                      eff_sig = if not part_sig.empty?: part_sig else: pending_sig
+                      pending_sig = ""
+                      tc_id = encode_gemini_call_id(next.tool_calls.size + 1, eff_sig)
                       next.tool_calls = next.tool_calls.append(
                         ToolCall(id: tc_id, name: fname, arguments_json: fargs)
                       )
-                    None: Unit
+                    None:
+                      if not part_sig.empty?
+                        pending_sig = part_sig
+                      end
                   end
                 end
               None: Unit
