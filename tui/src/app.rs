@@ -88,6 +88,19 @@ pub struct McpModalState {
     pub selected: usize,
 }
 
+/// Scrollable live LSP / Uniform compiler diagnostics modal state (`/diagnostics [path]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsModalState {
+    /// Modal border title.
+    pub title: String,
+    /// Rendered diagnostic report lines.
+    pub body: String,
+    /// Vertical line scroll offset.
+    pub scroll: u16,
+    /// Optional queried path for `r`=refresh.
+    pub path: Option<String>,
+}
+
 /// Single `/` command or `@file`/`@symbol` completion suggestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionItem {
@@ -110,11 +123,15 @@ pub struct CompletionState {
     pub selected: usize,
 }
 
-const SLASH_COMMANDS: [(&str, &str); 15] = [
+const SLASH_COMMANDS: [(&str, &str); 16] = [
     ("/help", "Show keybindings and slash commands"),
     (
         "/diff",
         "Inspect latest checkpoint or staged git diff (/diff staged)",
+    ),
+    (
+        "/diagnostics",
+        "Inspect live LSP / Uniform compiler diagnostics (/diagnostics [path])",
     ),
     ("/status", "Show compact git working tree status"),
     ("/compact", "Fold older completed turns with 0-LLM Folio"),
@@ -213,6 +230,8 @@ pub struct AppState {
     pub diff_modal: Option<DiffModalState>,
     /// Optional interactive `/mcp` approval modal.
     pub mcp_modal: Option<McpModalState>,
+    /// Optional scrollable `/diagnostics` modal.
+    pub diagnostics_modal: Option<DiagnosticsModalState>,
     /// Optional `/` or `@` autocomplete popup.
     pub completion: Option<CompletionState>,
     /// Latest coordinated `/speculate` run status for this session.
@@ -262,6 +281,7 @@ impl AppState {
             pending_approval: None,
             diff_modal: None,
             mcp_modal: None,
+            diagnostics_modal: None,
             completion: None,
             active_speculation: None,
             delegations: Vec::new(),

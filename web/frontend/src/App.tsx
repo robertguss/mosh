@@ -220,7 +220,7 @@ export function App(): React.ReactElement {
     setLiveTools([]);
     if (typeof EventSource === "undefined") return;
     const es = new EventSource(
-      `/api/sessions/${encodeURIComponent(activeSessionId)}/stream`,
+      `/api/sessions/${encodeURIComponent(activeSessionId)}/stream?live_only=1`,
     );
     es.onopen = () => setSseLive(true);
     es.onerror = () => setSseLive(false);

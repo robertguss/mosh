@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -22,8 +23,8 @@ use ratatui::{Frame, Terminal};
 
 use crate::MoshError;
 use crate::app::{
-    ActivePanel, AppState, ApprovalModalState, CompletionState, DiffModalState, McpModalState,
-    SessionsPickerState,
+    ActivePanel, AppState, ApprovalModalState, CompletionState, DiagnosticsModalState,
+    DiffModalState, McpModalState, SessionsPickerState,
 };
 use crate::client::{
     CompleteReplyDto, CostBreakdownDto, DaemonClient, DelegationDto, FoldReply, GitStatusDto,
@@ -62,6 +63,7 @@ enum UiEvent {
     SpeculationDone(Result<SpeculationDto, String>),
     WorldWinnerLanded(Result<LandWorldReply, String>),
     DelegationsLoaded(Result<Vec<DelegationDto>, String>),
+    DiagnosticsLoaded(Result<DiagnosticsModalState, String>),
 }
 
 /// Builds color-coded wrapped chat lines from persisted conversation history and live status.
@@ -258,6 +260,258 @@ fn diff_or_markdown_style(raw: &str, in_diff: bool, in_code: bool, default_style
     }
 }
 
+fn is_code_keyword(lang: &str, tok: &str) -> bool {
+    let low_lang = lang.trim().to_ascii_lowercase();
+    match low_lang.as_str() {
+        "mo" | "mosh" => matches!(
+            tok,
+            "module"
+                | "expose"
+                | "use"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "var"
+                | "let"
+                | "if"
+                | "else"
+                | "case"
+                | "end"
+                | "for"
+                | "in"
+                | "while"
+                | "return"
+                | "try"
+                | "assert"
+                | "test"
+                | "examples"
+                | "promise"
+                | "true"
+                | "false"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "break"
+                | "continue"
+        ),
+        "rs" | "rust" => matches!(
+            tok,
+            "pub"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "use"
+                | "mod"
+                | "let"
+                | "mut"
+                | "if"
+                | "else"
+                | "match"
+                | "for"
+                | "in"
+                | "while"
+                | "loop"
+                | "return"
+                | "async"
+                | "await"
+                | "true"
+                | "false"
+                | "self"
+                | "Self"
+        ),
+        "ts" | "tsx" | "js" | "jsx" | "typescript" | "javascript" => matches!(
+            tok,
+            "import"
+                | "export"
+                | "function"
+                | "const"
+                | "let"
+                | "var"
+                | "if"
+                | "else"
+                | "return"
+                | "interface"
+                | "type"
+                | "async"
+                | "await"
+                | "try"
+                | "catch"
+                | "true"
+                | "false"
+                | "null"
+        ),
+        "py" | "python" => matches!(
+            tok,
+            "def"
+                | "class"
+                | "import"
+                | "from"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "in"
+                | "while"
+                | "return"
+                | "with"
+                | "as"
+                | "try"
+                | "except"
+                | "True"
+                | "False"
+                | "None"
+        ),
+        "json" => matches!(tok, "true" | "false" | "null"),
+        "sh" | "bash" | "zsh" => matches!(
+            tok,
+            "if" | "then" | "else" | "fi" | "for" | "do" | "done" | "case" | "esac" | "export"
+        ),
+        _ => false,
+    }
+}
+
+fn find_line_comment_start(lang: &str, line: &str) -> Option<usize> {
+    let low = lang.trim().to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && (in_dq || in_sq) {
+            esc = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+        } else if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if !in_dq && !in_sq {
+            if b == b'#'
+                && matches!(
+                    low.as_str(),
+                    "mo" | "mosh" | "py" | "python" | "sh" | "bash" | "zsh"
+                )
+            {
+                return Some(i);
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Tokenizes one line of a fenced code block into color-coded spans cleanly without allocations per char.
+#[must_use]
+pub fn highlight_code_line(lang: &str, line: &str) -> Vec<Span<'static>> {
+    let comment_idx = find_line_comment_start(lang, line);
+    let (code_part, comment_part) = match comment_idx {
+        Some(idx) => (&line[..idx], Some(&line[idx..])),
+        None => (line, None),
+    };
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut chars = code_part.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut end = start + ch.len_utf8();
+            let mut esc = false;
+            for (idx, c2) in chars.by_ref() {
+                end = idx + c2.len_utf8();
+                if esc {
+                    esc = false;
+                } else if c2 == '\\' {
+                    esc = true;
+                } else if c2 == quote {
+                    break;
+                }
+            }
+            spans.push(Span::styled(
+                code_part[start..end].to_string(),
+                Style::default().fg(Color::Green),
+            ));
+        } else if ch.is_ascii_digit() {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, c2)) = chars.peek() {
+                if c2.is_ascii_alphanumeric() || c2 == '_' || c2 == '.' {
+                    end = idx + c2.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            spans.push(Span::styled(
+                code_part[start..end].to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, c2)) = chars.peek() {
+                if c2.is_ascii_alphanumeric() || c2 == '_' || c2 == '?' {
+                    end = idx + c2.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let tok = &code_part[start..end];
+            let style = if is_code_keyword(lang, tok) {
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::LightCyan)
+            };
+            spans.push(Span::styled(tok.to_string(), style));
+        } else {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, c2)) = chars.peek() {
+                if c2 == '"'
+                    || c2 == '\''
+                    || c2.is_ascii_digit()
+                    || c2.is_ascii_alphabetic()
+                    || c2 == '_'
+                {
+                    break;
+                }
+                end = idx + c2.len_utf8();
+                chars.next();
+            }
+            spans.push(Span::styled(
+                code_part[start..end].to_string(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+    }
+
+    if let Some(c) = comment_part {
+        spans.push(Span::styled(
+            c.to_string(),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ));
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
 fn push_prefixed_block(
     lines: &mut Vec<Line<'static>>,
     prefix: &str,
@@ -269,12 +523,19 @@ fn push_prefixed_block(
     let mut first = true;
     let mut in_code = false;
     let mut in_diff = false;
+    let mut code_lang = String::new();
     for part in body.lines() {
         let trimmed = part.trim_start();
         if rich_markdown && trimmed.starts_with("```") {
             let lang = trimmed.trim_start_matches('`').trim();
             in_code = !in_code;
-            in_diff = in_code && lang == "diff";
+            if in_code {
+                code_lang = lang.to_string();
+                in_diff = lang == "diff";
+            } else {
+                code_lang.clear();
+                in_diff = false;
+            }
             let fence_span = Span::styled(part.to_string(), Style::default().fg(Color::DarkGray));
             if first {
                 lines.push(Line::from(vec![
@@ -289,6 +550,17 @@ fn push_prefixed_block(
         }
         if trimmed.starts_with("--- a/") || trimmed.starts_with("+++ b/") {
             in_diff = true;
+        }
+        if rich_markdown && in_code && !in_diff {
+            let mut row_spans = if first {
+                first = false;
+                vec![Span::styled(prefix.to_string(), prefix_style)]
+            } else {
+                vec![Span::styled("  │ ", Style::default().fg(Color::DarkGray))]
+            };
+            row_spans.extend(highlight_code_line(&code_lang, part));
+            lines.push(Line::from(row_spans));
+            continue;
         }
         let line_style = if rich_markdown {
             diff_or_markdown_style(part, in_diff, in_code, body_style)
@@ -331,8 +603,28 @@ fn first_lines_preview(s: &str, max_lines: usize, max_chars: usize) -> String {
     truncate_line(&joined.join(" | "), max_chars)
 }
 
+/// Last rendered bounding rectangles used for mouse hit-testing and wheel scrolling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutRects {
+    /// Chat panel rectangle.
+    pub chat: Rect,
+    /// Recon Orient panel rectangle.
+    pub orient: Rect,
+    /// Worlds & Sub-Agents panel rectangle.
+    pub worlds: Rect,
+    /// Input bar rectangle.
+    pub input: Rect,
+    /// Approval modal rectangle when `pending_approval.is_some()`.
+    pub approval_modal: Option<Rect>,
+}
+
 /// Renders Mosh's workbench layout (`Telemetry`, `Chat`, `Recon PEEK`, `Worlds`, `Prompt`).
 pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
+    let _ = render_ui_with_layout(frame, app);
+}
+
+/// Renders Mosh's workbench layout and returns hit-testable panel rectangles.
+pub fn render_ui_with_layout(frame: &mut Frame<'_>, app: &AppState) -> LayoutRects {
     let input_line_count = app.input_buf.split('\n').count().max(1);
     let input_height = u16::try_from((input_line_count + 2).clamp(3, 7)).unwrap_or(3);
 
@@ -543,10 +835,13 @@ pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
         );
     frame.render_widget(input_box, outer[2]);
 
+    let mut approval_modal = None;
     if let Some(ref appr) = app.pending_approval {
-        render_approval_modal(frame, appr);
+        approval_modal = Some(render_approval_modal(frame, appr));
     } else if let Some(ref diff) = app.diff_modal {
         render_diff_modal(frame, diff);
+    } else if let Some(ref diag) = app.diagnostics_modal {
+        render_diagnostics_modal(frame, diag);
     } else if let Some(ref mcp) = app.mcp_modal {
         render_mcp_modal(frame, mcp);
     } else if let Some(ref picker) = app.sessions_modal {
@@ -564,9 +859,16 @@ pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             frame.set_cursor_position((cx, cy));
         }
     }
+    LayoutRects {
+        chat: chat_area,
+        orient: right[0],
+        worlds: right[1],
+        input: outer[2],
+        approval_modal,
+    }
 }
 
-fn render_approval_modal(frame: &mut Frame<'_>, appr: &ApprovalModalState) {
+fn render_approval_modal(frame: &mut Frame<'_>, appr: &ApprovalModalState) -> Rect {
     let area = frame.area();
     let w = area.width.saturating_sub(10).clamp(44, 86);
     let h = 11u16.min(area.height.saturating_sub(2)).max(8);
@@ -608,6 +910,51 @@ fn render_approval_modal(frame: &mut Frame<'_>, appr: &ApprovalModalState) {
                 .title(format!("Approval Required ({})", appr.approval_id)),
         );
     frame.render_widget(box_w, rect);
+    rect
+}
+
+fn render_diagnostics_modal(frame: &mut Frame<'_>, diag: &DiagnosticsModalState) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(6).clamp(50, 120);
+    let h = area.height.saturating_sub(4).clamp(12, 42);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, rect);
+    let body: Vec<Line<'_>> = if diag.body.trim().is_empty() {
+        vec![Line::from("(no diagnostics reported)")]
+    } else {
+        diag.body
+            .lines()
+            .map(|ln| {
+                let low = ln.to_ascii_lowercase();
+                let st = if low.contains("[error]") || low.contains("error:") {
+                    Style::default().fg(Color::Red)
+                } else if low.contains("[warning]") || low.contains("warning:") {
+                    Style::default().fg(Color::Yellow)
+                } else if low.contains("0 issues") || low.contains("exit=0") {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default()
+                };
+                Line::from(Span::styled(ln.to_string(), st))
+            })
+            .collect()
+    };
+    let widget = Paragraph::new(Text::from(body))
+        .scroll((diag.scroll, 0))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(
+                    "{} (Up/Down/PgUp/PgDn=scroll | r=refresh | Esc/q=close)",
+                    diag.title
+                )),
+        );
+    frame.render_widget(widget, rect);
 }
 
 fn render_diff_modal(frame: &mut Frame<'_>, diff: &DiffModalState) {
@@ -822,7 +1169,96 @@ impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut out = io::stdout();
-        let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(
+            out,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+    }
+}
+
+/// High-level side effect requested by a mouse click or scroll gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    /// Scroll / focus updated purely in `AppState`.
+    None,
+    /// User clicked an approval modal action button (`allow_once`, `allow_session`, `deny`).
+    DecideApproval(&'static str),
+}
+
+fn point_in_rect(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
+}
+
+/// Applies mouse wheel scrolling and panel/row/approval click gestures purely against `LayoutRects`.
+pub fn handle_mouse_event(
+    app: &mut AppState,
+    rects: LayoutRects,
+    mouse: MouseEvent,
+) -> MouseAction {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if let Some(ref mut d) = app.diff_modal {
+                d.scroll = d.scroll.saturating_sub(3);
+            } else if let Some(ref mut diag) = app.diagnostics_modal {
+                diag.scroll = diag.scroll.saturating_sub(3);
+            } else {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
+            }
+            MouseAction::None
+        }
+        MouseEventKind::ScrollDown => {
+            if let Some(ref mut d) = app.diff_modal {
+                d.scroll = d.scroll.saturating_add(3);
+            } else if let Some(ref mut diag) = app.diagnostics_modal {
+                diag.scroll = diag.scroll.saturating_add(3);
+            } else {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+            }
+            MouseAction::None
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.pending_approval.is_some()
+                && let Some(ar) = rects.approval_modal
+                && point_in_rect(ar, mouse.column, mouse.row)
+            {
+                let rel_x = mouse.column.saturating_sub(ar.x);
+                let third = ar.width / 3;
+                let dec = if rel_x < third {
+                    "allow_once"
+                } else if rel_x < third.saturating_mul(2) {
+                    "allow_session"
+                } else {
+                    "deny"
+                };
+                return MouseAction::DecideApproval(dec);
+            }
+            if app.pending_approval.is_some()
+                || app.diff_modal.is_some()
+                || app.diagnostics_modal.is_some()
+                || app.mcp_modal.is_some()
+                || app.sessions_modal.is_some()
+            {
+                return MouseAction::None;
+            }
+            if point_in_rect(rects.chat, mouse.column, mouse.row) {
+                app.focus = ActivePanel::Chat;
+            } else if point_in_rect(rects.orient, mouse.column, mouse.row) {
+                app.focus = ActivePanel::Orient;
+            } else if point_in_rect(rects.worlds, mouse.column, mouse.row) {
+                app.focus = ActivePanel::Worlds;
+                let row_idx =
+                    usize::from(mouse.row.saturating_sub(rects.worlds.y.saturating_add(1)));
+                if row_idx < app.worlds.len() {
+                    app.selected_world = row_idx;
+                }
+            } else if point_in_rect(rects.input, mouse.column, mouse.row) {
+                app.focus = ActivePanel::Input;
+            }
+            MouseAction::None
+        }
+        _ => MouseAction::None,
     }
 }
 
@@ -853,7 +1289,6 @@ pub fn run_tui_loop_with_options(
     app.auto_approve = auto_approve;
     refresh_snapshot(&client, &mut app);
 
-    let initial_last_id = app.events.last().map(|e| e.seq.to_string());
     let (ui_tx, ui_rx) = mpsc::sync_channel::<UiEvent>(256);
 
     let active_session = Arc::new(Mutex::new(session_id.to_string()));
@@ -873,13 +1308,7 @@ pub fn run_tui_loop_with_options(
     let sse_handle = thread::Builder::new()
         .name("mosh-sse".to_string())
         .spawn(move || {
-            sse_client.stream_sse_loop_dynamic(
-                &sse_sess,
-                &sse_gen,
-                initial_last_id,
-                &stop_sse,
-                &sse_tx,
-            );
+            sse_client.stream_sse_loop_dynamic_live(&sse_sess, &sse_gen, &stop_sse, &sse_tx);
         })
         .map_err(MoshError::Io)?;
 
@@ -904,7 +1333,12 @@ pub fn run_tui_loop_with_options(
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let _restore_guard = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1102,6 +1536,43 @@ fn spawn_delegations_job(client: DaemonClient, session_id: String, ui_tx: SyncSe
                 .list_delegations(&session_id)
                 .map_err(|e| e.to_string());
             let _ = ui_tx.send(UiEvent::DelegationsLoaded(res));
+        });
+}
+
+fn spawn_diagnostics_job(client: DaemonClient, path: Option<String>, ui_tx: SyncSender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("mosh-diag".to_string())
+        .spawn(move || {
+            let res = client
+                .diagnostics(path.as_deref())
+                .map(|d| {
+                    let status_txt = if d.ok { "OK" } else { "ISSUES" };
+                    let title = format!("Diagnostics ({}) [{}]", d.path, status_txt);
+                    let mut body = d.output;
+                    if !d.uniforms.is_empty() {
+                        let u_list: Vec<String> = d
+                            .uniforms
+                            .iter()
+                            .map(|u| {
+                                format!(
+                                    "{} ({}={})",
+                                    u.language,
+                                    u.lsp_program,
+                                    if u.lsp_available { "ready" } else { "missing" }
+                                )
+                            })
+                            .collect();
+                        body = format!("Uniforms: {}\n\n{body}", u_list.join(", "));
+                    }
+                    DiagnosticsModalState {
+                        title,
+                        body,
+                        scroll: 0,
+                        path,
+                    }
+                })
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiEvent::DiagnosticsLoaded(res));
         });
 }
 
@@ -1466,6 +1937,13 @@ fn run_event_loop(
                 UiEvent::DiffLoaded(Err(err)) => {
                     app.status_line = format!("Diff unavailable: {err}");
                 }
+                UiEvent::DiagnosticsLoaded(Ok(modal)) => {
+                    app.status_line = modal.title.clone();
+                    app.diagnostics_modal = Some(modal);
+                }
+                UiEvent::DiagnosticsLoaded(Err(err)) => {
+                    app.status_line = format!("Diagnostics failed: {err}");
+                }
                 UiEvent::GitStatusLoaded(Ok(gs)) => {
                     let body = if gs.output.trim().is_empty() {
                         "clean working tree".to_string()
@@ -1691,12 +2169,34 @@ fn run_event_loop(
             }
         }
 
-        terminal.draw(|f| render_ui(f, app))?;
+        let mut last_rects = LayoutRects::default();
+        terminal.draw(|f| {
+            last_rects = render_ui_with_layout(f, app);
+        })?;
         if event::poll(Duration::from_millis(80))? {
             let ev = event::read()?;
+            if let Event::Mouse(mouse) = ev {
+                if let MouseAction::DecideApproval(dec) = handle_mouse_event(app, last_rects, mouse)
+                    && let Some(appr) = app.pending_approval.take()
+                {
+                    app.busy = true;
+                    app.status_line =
+                        format!("Resuming turn after '{dec}' for {}...", appr.tool_name);
+                    spawn_approval_decision(
+                        client.clone(),
+                        app.session_id.clone(),
+                        appr.approval_id,
+                        dec,
+                        app.auto_approve,
+                        ui_tx.clone(),
+                    );
+                }
+                continue;
+            }
             if let Event::Paste(pasted) = ev {
                 if app.pending_approval.is_none()
                     && app.diff_modal.is_none()
+                    && app.diagnostics_modal.is_none()
                     && app.mcp_modal.is_none()
                     && app.sessions_modal.is_none()
                     && app.focus == ActivePanel::Input
@@ -1794,6 +2294,40 @@ fn run_event_loop(
                     }
                     _ => {
                         app.diff_modal = Some(dmodal);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(mut diag) = app.diagnostics_modal.take() {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        app.status_line = "Closed diagnostics viewer".to_string();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        diag.scroll = diag.scroll.saturating_sub(1);
+                        app.diagnostics_modal = Some(diag);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        diag.scroll = diag.scroll.saturating_add(1);
+                        app.diagnostics_modal = Some(diag);
+                    }
+                    KeyCode::PageUp => {
+                        diag.scroll = diag.scroll.saturating_sub(12);
+                        app.diagnostics_modal = Some(diag);
+                    }
+                    KeyCode::PageDown => {
+                        diag.scroll = diag.scroll.saturating_add(12);
+                        app.diagnostics_modal = Some(diag);
+                    }
+                    KeyCode::Char('r') => {
+                        let p = diag.path.clone();
+                        app.status_line = "Refreshing diagnostics...".to_string();
+                        app.diagnostics_modal = Some(diag);
+                        spawn_diagnostics_job(client.clone(), p, ui_tx.clone());
+                    }
+                    _ => {
+                        app.diagnostics_modal = Some(diag);
                     }
                 }
                 continue;
@@ -2029,7 +2563,7 @@ fn run_event_loop(
                         break;
                     } else if raw == "/help" {
                         app.status_line =
-                            "/diff /status /compact /cost /delegations /speculate /mcp /steer /undo /sessions /model /quit"
+                            "/diff /diagnostics /status /compact /cost /delegations /speculate /mcp /steer /undo /sessions /model /quit"
                                 .to_string();
                     } else if raw == "/cancel" {
                         if app.busy && !app.cancelling {
@@ -2070,6 +2604,15 @@ fn run_event_loop(
                     } else if raw == "/mcp" {
                         app.status_line = "Loading .mosh/mcp.json servers...".to_string();
                         spawn_mcp_list_job(client.clone(), ui_tx.clone());
+                    } else if let Some(rest) = raw.strip_prefix("/diagnostics") {
+                        let trimmed = rest.trim();
+                        let path_opt = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                        app.status_line = "Running live LSP / Uniform diagnostics...".to_string();
+                        spawn_diagnostics_job(client.clone(), path_opt, ui_tx.clone());
                     } else if let Some(rest) = raw.strip_prefix("/diff") {
                         app.status_line = "Loading diff...".to_string();
                         spawn_diff_job(

@@ -12,6 +12,8 @@ api
   get "/health" Server.health
   get "/api/orient" Server.orient
   post "/api/index" Server.run_index
+  get "/api/policy" Server.get_policy
+  get "/api/diagnostics" Server.workspace_diagnostics
   get "/api/git/status" Server.git_status
   get "/api/git/diff" Server.git_diff
   get "/api/complete" Server.complete_symbols_and_files

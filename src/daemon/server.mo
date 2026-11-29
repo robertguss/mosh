@@ -25,6 +25,8 @@ list_session_delegations,
 post_inbox,
 orient,
 run_index,
+get_policy,
+workspace_diagnostics,
 git_status,
 git_diff,
 complete_symbols_and_files,
@@ -58,6 +60,8 @@ use Runner.McpClient
 use Runner.McpConfig
 use Security.Approvals
 use Security.Capseal
+use Security.Confinement
+use Security.Policy
 use Store.Schema
 use Store.Sessions
 use Types{
@@ -71,6 +75,7 @@ use Types{
   empty_usage,
   provider_from_text
 }
+use Uniforms.Lsp
 use Uniforms.Registry
 use Worlds.Checkpoint{CheckpointError}
 use Worlds.Projection{ProjectionError}
@@ -728,9 +733,19 @@ fn session_messages(_req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Res
   )
 end
 
-## `ReadFiles`-only GET `/api/sessions/:id/stream` supporting `Last-Event-ID` catchup replay + SSE.
+## `ReadFiles`-only GET `/api/sessions/:id/stream` supporting `live_only=1` and `Last-Event-ID` SSE.
 fn session_stream(req: Api.Request, id: Text, rf: ReadFiles) : Result(Api.Response, DaemonError)
-  last_raw = case Api.header(req, "Last-Event-ID")
+  live_raw = (Api.query_param(req, "live_only") or "0").trim.ascii_lowercase
+  live_only? = live_raw == "1" or live_raw == "true"
+  hdr_last = case Api.header(req, "Last-Event-ID")
+    Some(v) if not v.trim.empty?: Some(v.trim)
+    Some(_) | None: None
+  end
+  if live_only?
+    return Ok(Api.sse_stream_with(["session:#{id}", "sessions"], hdr_last, Some(2000), []))
+  end
+
+  last_raw = case hdr_last
     Some(v): Some(v)
     None: Api.query_param(req, "last_event_id")
   end
@@ -846,6 +861,167 @@ fn run_index(req: Api.Request, files: Files, cmd: Command, clock: Clock) : Resul
   })
   res = Api.json_response(200, payload)
   Ok(Api.with_sse_publish_json(res, "sessions", "mosh.recon.indexed", report_json))
+end
+
+## `ReadFiles`-only GET `/api/policy` — inspects active `.mosh/policy.json` permission rules.
+fn get_policy(_req: Api.Request, rf: ReadFiles) : Result(Api.Response, DaemonError)
+  exists? = rf.exists?(Policy.policy_file_path)
+  cfg = Policy.load_workspace_policy_ro(rf)
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "exists": Json.Boolean(exists?),
+        "path": Json.String(Policy.policy_file_path),
+        "rules": Policy.policy_rules_json(cfg)
+      })
+    )
+  )
+end
+
+fn run_uniform_check_diag(u: Types.UniformSpec, rel: Text, files: Files, cmd: Command) : (
+  Bool,
+  Text
+)
+  if u.check_cmd.empty?
+    return (true, "#{u.language}: LSP '#{u.lsp_program}' unavailable and no check_cmd configured")
+  end
+  prog = u.check_cmd.first or ""
+  var args = u.check_cmd.drop(1)
+  if u.language == "mo" and args.size == 1 and (args.first or "") == "check"
+    if rel != "."
+      args = args.append(rel)
+    else if files.exists?("src/main.mo")
+      args = args.append("src/main.mo")
+    else
+      return (true, "mo: no target .mo file specified")
+    end
+  end
+  case Command.run(cmd, prog, args, 20.seconds)
+    Error(ce): (false, "#{u.language} check error: #{ce.to_text}")
+    Ok(out):
+      ok? = Command.ok?(out)
+      body = "#{out.stdout}\n#{out.stderr}".trim
+      summary = if body.empty?
+        if ok?: "0 issues" else: "exit #{out.status}"
+      else
+        body
+      end
+      (ok?, "Uniform #{u.language} (#{prog} #{args.join(" ")}): exit=#{out.status}\n#{summary}")
+  end
+end
+
+## GET `/api/diagnostics?path=...` — queries live LSP diagnostics (with Uniform check fallback).
+fn workspace_diagnostics(req: Api.Request, files: Files, cmd: Command, env: Env) : Result(
+  Api.Response,
+  DaemonError
+)
+  raw_path = (Api.query_param(req, "path") or "").trim
+  target_rel = if raw_path.empty?
+    "."
+  else
+    try Confinement.resolve_under_workspace(raw_path).map_error(
+      fn(ce) ApiBadRequest(reason: Confinement.to_text(ce)) end
+    )
+  end
+  uniforms = Registry.detect_uniforms(files, cmd)
+  mbin = (env.get("MOSH_BIN") or "mosh").trim
+  eff_bin = if mbin.empty?: "mosh" else: mbin
+
+  var u_arr = []
+  for u in uniforms
+    u_arr = u_arr.append(
+      Json.Object({
+        "language": Json.String(u.language),
+        "lsp_program": Json.String(u.lsp_program),
+        "lsp_available": Json.Boolean(u.lsp_available?)
+      })
+    )
+  end
+
+  if uniforms.empty?
+    return Ok(
+      Api.json_response(
+        200,
+        Json.Object({
+          "ok": Json.Boolean(true),
+          "path": Json.String(target_rel),
+          "uniforms": Json.Array(u_arr),
+          "output": Json.String("No language uniforms detected in workspace.")
+        })
+      )
+    )
+  end
+
+  if target_rel != "."
+    u_opt = case Registry.uniform_for_path(uniforms, target_rel)
+      Some(u): Some(u)
+      None: uniforms.first
+    end
+    return case u_opt
+      None: Ok(
+        Api.json_response(
+          200,
+          Json.Object({
+            "ok": Json.Boolean(true),
+            "path": Json.String(target_rel),
+            "uniforms": Json.Array(u_arr),
+            "output": Json.String("No matching uniform for #{target_rel}")
+          })
+        )
+      )
+      Some(u):
+        if u.lsp_available?
+          case Lsp.query_lsp_bridge(cmd, eff_bin, ".", target_rel, "diagnostics", 0, 0, u)
+            Ok(txt): return Ok(
+              Api.json_response(
+                200,
+                Json.Object({
+                  "ok": Json.Boolean(true),
+                  "path": Json.String(target_rel),
+                  "uniforms": Json.Array(u_arr),
+                  "output": Json.String(txt)
+                })
+              )
+            )
+            Error(_): Unit
+          end
+        end
+        (ok?, diag_txt) = run_uniform_check_diag(u, target_rel, files, cmd)
+        Ok(
+          Api.json_response(
+            200,
+            Json.Object({
+              "ok": Json.Boolean(ok?),
+              "path": Json.String(target_rel),
+              "uniforms": Json.Array(u_arr),
+              "output": Json.String(diag_txt)
+            })
+          )
+        )
+    end
+  end
+
+  var all_ok? = true
+  var sections = []
+  for u in uniforms.take(2)
+    (ok?, diag_txt) = run_uniform_check_diag(u, ".", files, cmd)
+    if not ok?
+      all_ok? = false
+    end
+    sections = sections.append(diag_txt)
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "ok": Json.Boolean(all_ok?),
+        "path": Json.String("."),
+        "uniforms": Json.Array(u_arr),
+        "output": Json.String(sections.join("\n\n"))
+      })
+    )
+  )
 end
 
 ## GET `/api/git/status` — runs `git status --short --branch` safely inside workspace.

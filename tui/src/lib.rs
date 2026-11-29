@@ -67,10 +67,6 @@ fn execute_sync_turn(
         let _ = http.trigger_index(500);
     }
     http.ensure_session_with_model(session_id, session_id, provider, model)?;
-    let initial_last_id = http
-        .list_events(session_id)
-        .ok()
-        .and_then(|evs| evs.last().map(|e| e.seq.to_string()));
 
     let stop = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(false));
@@ -85,7 +81,7 @@ fn execute_sync_turn(
     let sse_handle = thread::Builder::new()
         .name("mosh-cli-sse".to_string())
         .spawn(move || {
-            sse_client.stream_sse_loop(&sid_owned, initial_last_id, &stop_sse, &tx);
+            sse_client.stream_sse_loop_live(&sid_owned, &stop_sse, &tx);
         })
         .map_err(MoshError::Io)?;
 

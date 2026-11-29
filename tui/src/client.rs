@@ -349,6 +349,37 @@ pub struct CompleteReplyDto {
     pub symbols: Vec<CompleteSymbolDto>,
 }
 
+/// Summary entry for a detected language uniform inside `/api/diagnostics`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticUniformDto {
+    /// Language identifier (`mo`, `rust`, `typescript`, `python`).
+    pub language: String,
+    /// Configured LSP executable name.
+    #[serde(default)]
+    pub lsp_program: String,
+    /// Whether the LSP server binary is available on `PATH`.
+    #[serde(default)]
+    pub lsp_available: bool,
+}
+
+/// Live LSP / Uniform diagnostics response returned by `GET /api/diagnostics`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticsReplyDto {
+    /// Whether diagnostics check succeeded with zero compiler/check errors.
+    #[serde(default)]
+    pub ok: bool,
+    /// Inspected target file or `"."` for workspace check.
+    #[serde(default)]
+    pub path: String,
+    /// Detected language uniforms.
+    #[serde(default)]
+    pub uniforms: Vec<DiagnosticUniformDto>,
+    /// Rendered diagnostics or compiler check report text.
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Configured `.mosh/mcp.json` servers list reply.
 /// Configured MCP server status entry returned by `GET /api/mcp/servers`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpServerDto {
@@ -1078,6 +1109,16 @@ impl DaemonClient {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Queries live LSP / Uniform compiler diagnostics via `GET /api/diagnostics`.
+    pub fn diagnostics(&self, path: Option<&str>) -> Result<DiagnosticsReplyDto, MoshError> {
+        let endpoint = match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => format!("/api/diagnostics?path={}", encode_query_component(p)),
+            None => "/api/diagnostics".to_string(),
+        };
+        let raw = self.request("GET", &endpoint, None)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     /// Lists configured `.mosh/mcp.json` servers & SHA-256 pin state via `GET /api/mcp/servers`.
     pub fn list_mcp_servers(&self) -> Result<Vec<McpServerDto>, MoshError> {
         let raw = self.request("GET", "/api/mcp/servers", None)?;
@@ -1247,6 +1288,18 @@ impl DaemonClient {
         Ok(collected)
     }
 
+    /// Streams live SSE frames continuously (`?live_only=1`) without replaying old turn catchup.
+    pub fn stream_sse_loop_live(
+        &self,
+        session_id: &str,
+        stop: &AtomicBool,
+        tx: &SyncSender<StreamMessage>,
+    ) {
+        let active_session = Arc::new(Mutex::new(session_id.to_string()));
+        let session_gen = Arc::new(AtomicU64::new(1));
+        self.stream_sse_loop_dynamic_live(&active_session, &session_gen, stop, tx);
+    }
+
     /// Streams live SSE frames continuously with `Last-Event-ID` reconnects until `stop` is set.
     pub fn stream_sse_loop(
         &self,
@@ -1266,6 +1319,17 @@ impl DaemonClient {
         );
     }
 
+    /// Streams live-only SSE frames (`?live_only=1`), rebinding immediately on `session_gen` bumps.
+    pub fn stream_sse_loop_dynamic_live(
+        &self,
+        active_session: &Arc<Mutex<String>>,
+        session_gen: &Arc<AtomicU64>,
+        stop: &AtomicBool,
+        tx: &SyncSender<StreamMessage>,
+    ) {
+        self.stream_sse_loop_dynamic_inner(active_session, session_gen, None, stop, tx, true);
+    }
+
     /// Streams live SSE frames continuously, immediately rebinding whenever `session_gen` bumps.
     pub fn stream_sse_loop_dynamic(
         &self,
@@ -1274,6 +1338,25 @@ impl DaemonClient {
         initial_last_event_id: Option<String>,
         stop: &AtomicBool,
         tx: &SyncSender<StreamMessage>,
+    ) {
+        self.stream_sse_loop_dynamic_inner(
+            active_session,
+            session_gen,
+            initial_last_event_id,
+            stop,
+            tx,
+            false,
+        );
+    }
+
+    fn stream_sse_loop_dynamic_inner(
+        &self,
+        active_session: &Arc<Mutex<String>>,
+        session_gen: &Arc<AtomicU64>,
+        initial_last_event_id: Option<String>,
+        stop: &AtomicBool,
+        tx: &SyncSender<StreamMessage>,
+        live_only: bool,
     ) {
         let mut last_id = initial_last_event_id;
         let mut cur_gen = session_gen.load(Ordering::Relaxed);
@@ -1302,8 +1385,9 @@ impl DaemonClient {
                 Some(id) if !id.is_empty() => format!("Last-Event-ID: {id}\r\n"),
                 _ => String::new(),
             };
+            let suffix = if live_only { "?live_only=1" } else { "" };
             let req = format!(
-                "GET /api/sessions/{session_id}/stream HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n{id_hdr}Connection: keep-alive\r\n\r\n",
+                "GET /api/sessions/{session_id}/stream{suffix} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n{id_hdr}Connection: keep-alive\r\n\r\n",
                 self.host_port
             );
             let mut stream = stream;

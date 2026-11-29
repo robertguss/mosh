@@ -34,6 +34,7 @@ use Runner.Inbox
 use Runner.Tools{ToolDispatchOutcome}
 use Security.Approvals
 use Security.Capseal
+use Security.Policy{PolicyVerdict}
 use Store.Schema
 use Store.Sessions
 use Store.Taint
@@ -1349,6 +1350,7 @@ fn execute_tool_batch(
   var st = st0
   var batch_msgs = initial_msgs
   var discovered_all = []
+  policy = Policy.load_workspace_policy(files)
 
   for (idx, tc) in calls.enumerate
     if Schema.is_cancel_requested?(files, st.session_id)
@@ -1384,9 +1386,76 @@ fn execute_tool_batch(
       return BatchCancelled(db: db_g, st: st_g, msgs: append_all_msgs(batch_msgs, gov_m))
     end
 
-    gate_check? = not (idx == 0 and skip_first_gate?) and not st.auto_approve?
+    p_verdict = Policy.evaluate_tool_policy(policy, tc)
+    var skip_approval_by_policy? = false
+    var policy_risk_opt = None
+    case p_verdict
+      VerdictHardBlocked(reason: br) | VerdictDenied(reason: br):
+        SseBus.emit(
+          bus,
+          "session:#{st.session_id}",
+          "mosh.tool.start",
+          Json.Object({
+            "session_id": Json.String(st.session_id),
+            "step": Json.int(step_idx),
+            "call_id": Json.String(tc.id),
+            "name": Json.String(tc.name),
+            "args_preview": Json.String(truncate_preview(tc.arguments_json, 120))
+          })
+        )
+        block_msg = "Policy/security blocked '#{tc.name}': #{br}"
+        (db_blk, st_blk, tr_blk) = record_shaped_tool_output(
+          db,
+          st,
+          tc,
+          block_msg,
+          "error",
+          true,
+          false,
+          vault,
+          now
+        )
+        db = db_blk
+        st = st_blk
+        SseBus.emit(
+          bus,
+          "session:#{st.session_id}",
+          "mosh.tool.done",
+          Json.Object({
+            "session_id": Json.String(st.session_id),
+            "step": Json.int(step_idx),
+            "call_id": Json.String(tc.id),
+            "name": Json.String(tc.name),
+            "ok": Json.Boolean(false),
+            "tainted": Json.Boolean(false),
+            "summary": Json.String(truncate_preview(tr_blk.output, 140))
+          })
+        )
+        batch_msgs = batch_msgs.append(
+          TurnMessage(
+            role: Tool,
+            text: tr_blk.output,
+            tool_calls: [],
+            tool_result: Some(tr_blk),
+            tainted?: false,
+            cache_control: None
+          )
+        )
+        continue
+      VerdictAllowed(reason: _): skip_approval_by_policy? = true
+      VerdictAsk(scope: sc, risk_level: rl, reason: rr): policy_risk_opt = Some((sc, rl, rr))
+      VerdictDefault: Unit
+    end
+
+    gate_check? = not (idx == 0 and skip_first_gate?) and
+      not st.auto_approve? and
+      not skip_approval_by_policy?
     if gate_check?
-      case Approvals.classify_tool_risk(tc)
+      effective_risk = case policy_risk_opt
+        Some(r): Some(r)
+        None: Approvals.classify_tool_risk(tc)
+      end
+      case effective_risk
         Some(rinfo):
           scope = rinfo.0
           rlevel = rinfo.1
