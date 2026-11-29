@@ -41,6 +41,7 @@ ApprovalGrantRec(..),
 FoldCursorRec(..),
 SpeculationBranchRec(..),
 SpeculationRec(..),
+DelegationRec(..),
 provider_to_text,
 provider_from_text,
 trust_level_rank,
@@ -563,4 +564,22 @@ struct SpeculationRec
   status: Text
   created_at: Time
   updated_at: Time
+end
+
+## Scoped sub-agent delegation record persisted in `mosh_delegations`.
+struct DelegationRec
+  id: Text
+  parent_session_id: Text
+  child_session_id: Text
+  role: Text
+  prompt: Text
+  budget_usd: Decimal
+  world_id: Option(Text)
+  depth: Int
+  status: Text
+  summary: Text
+  cost_usd: Decimal
+  tainted?: Bool
+  created_at: Time
+  finished_at: Option(Time)
 end

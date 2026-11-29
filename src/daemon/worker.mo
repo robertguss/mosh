@@ -6,13 +6,15 @@ expose process_session_once,
 drain_tick,
 run_session_prompt,
 decide_and_resume_approval,
-run_speculative_world_turn
+run_speculative_world_turn,
+run_session_delegation
 use Api
 use Command
 use Daemon.Server
 use Daemon.SseBus
 use Json
 use Modb.Ledger{Db}
+use Runner.Delegate
 use Runner.Inbox
 use Runner.Loop
 use Security.Capseal
@@ -468,4 +470,73 @@ fn run_speculative_world_turn(
   SseBus.emit(bus, "session:#{spec.session_id}", "mosh.speculate.updated", payload)
   res = Api.json_response(200, payload)
   Ok(Api.with_sse_publish_json(res, "sessions", "mosh.speculate.updated", payload))
+end
+
+fn map_delegate_err(de: Delegate.DelegateError) : Server.DaemonError
+  case de
+    Delegate.DelNotFound(id: _): Server.ApiNotFound(reason: Delegate.to_text(de))
+    Delegate.DelInvalidRole(role: _) | Delegate.DelInvalidPrompt | Delegate.DelDepthLimit(
+      depth: _,
+      max_depth: _
+    ) | Delegate.DelBudgetRefused(reason: _): Server.ApiBadRequest(reason: Delegate.to_text(de))
+    Delegate.DelSecurityErr(reason: _): Server.ApiConflict(reason: Delegate.to_text(de))
+    Delegate.DelLedgerErr(_) | Delegate.DelTableErr(_) | Delegate.DelSessionErr(_) | Delegate
+      .DelProjErr(_): Server.ApiStorageFailed(reason: Delegate.to_text(de))
+  end
+end
+
+## `POST /api/sessions/:id/delegations` — spawns a scoped child delegation turn and records it.
+fn run_session_delegation(
+  req: Api.Request,
+  id: Text,
+  files: Files,
+  net: Network,
+  cmd: Command,
+  env: Env,
+  clock: Clock
+) : Result(Api.Response, Server.DaemonError)
+  doc = try Server.parse_req_json(req)
+  role = (doc.text_at("role") or "research").trim
+  task = (doc.text_at("task") or "").trim
+  if task.empty?
+    return Error(Server.ApiBadRequest(reason: "delegation task cannot be empty"))
+  end
+  isolated? = doc.bool_at("isolated_world") or (doc.bool_at("isolated_world?") or false)
+  req_budget_opt = case doc.get("max_cost_usd")
+    Some(Json.String(s)): s.trim.to_decimal
+    Some(v) if v is Json.Number(_): v.to_text.trim.to_decimal
+    Some(_) | None: None
+  end
+  max_steps = Int.max(1, Int.min(6, doc.int_at("max_steps") or 4))
+  auto_approve? = doc.bool_at("auto_approve") or false
+  now = clock.now
+  db0 = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) Server.ApiStorageFailed(reason: e.to_text) end
+  )
+  existing = case Delegate.list_delegations(db0, id)
+    Ok(xs): xs
+    Error(_): []
+  end
+  stamp = now.to_text.replace(":", "")
+  del_id = "del_#{id}_#{existing.size + 1}_#{stamp}"
+  (rec, diff_note) = try Loop.run_delegated_child_api(
+    files,
+    cmd,
+    net,
+    build_vault_from_env(env),
+    SseBus.from_env(env, net),
+    resolve_mosh_bin(env),
+    id,
+    del_id,
+    role,
+    task,
+    isolated?,
+    req_budget_opt,
+    max_steps,
+    auto_approve?,
+    now
+  ).map_error(map_delegate_err)
+  payload = Json.Object({"delegation": rec.to_json, "diff_note": Json.String(diff_note)})
+  res = Api.json_response(200, payload)
+  Ok(Api.with_sse_publish_json(res, "session:#{id}", "mosh.delegation.completed", rec.to_json))
 end

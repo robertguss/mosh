@@ -21,6 +21,7 @@ session_cost_breakdown,
 session_events,
 session_messages,
 session_stream,
+list_session_delegations,
 post_inbox,
 orient,
 run_index,
@@ -50,6 +51,7 @@ use Providers.Pricing
 use Recon.Crawler
 use Recon.Graph
 use Recon.Orient
+use Runner.Delegate
 use Runner.Inbox
 use Runner.Loop
 use Runner.McpClient
@@ -612,6 +614,14 @@ fn session_cost_breakdown(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
       end
     Error(_): Unit
   end
+  var del_spent = 0.to_decimal
+  case Delegate.list_delegations(db, id)
+    Ok(dels):
+      for d in dels
+        del_spent += d.cost_usd
+      end
+    Error(_): Unit
+  end
   folios = case Sessions.list_folios(db, id)
     Ok(fs): fs
     Error(_): []
@@ -631,10 +641,39 @@ fn session_cost_breakdown(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
         "output_usd": Json.String(bd.output_usd.to_text),
         "cache_read_usd": Json.String(bd.cache_read_usd.to_text),
         "cache_write_usd": Json.String(bd.cache_write_usd.to_text),
-        "total_usd": Json.String((sess.total_cost_usd + rlm_spent).to_text),
+        "total_usd": Json.String((sess.total_cost_usd + rlm_spent + del_spent).to_text),
         "rlm_cost_usd": Json.String(rlm_spent.to_text),
+        "delegation_cost_usd": Json.String(del_spent.to_text),
         "estimated_cache_savings_usd": Json.String(est_savings.to_text),
         "folded_spans_count": Json.int(folios.size)
+      })
+    )
+  )
+end
+
+## `ReadFiles`-only GET `/api/sessions/:id/delegations`
+fn list_session_delegations(_req: Api.Request, id: Text, rf: ReadFiles) : Result(
+  Api.Response,
+  DaemonError
+)
+  if not rf.exists?(Schema.state_file_path)
+    return Error(ApiNotFound(reason: "no state store initialized yet"))
+  end
+  db = try open_db_ro(rf)
+  _sess = try (
+    try Sessions.get_session(db, id).map_error(
+      fn(e) ApiStorageFailed(reason: Sessions.to_text(e)) end
+    )
+  ).or_fail(ApiNotFound(reason: "session '#{id}' not found"))
+  dels = try Delegate.list_delegations(db, id).map_error(
+    fn(e) ApiStorageFailed(reason: Delegate.to_text(e)) end
+  )
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "session_id": Json.String(id),
+        "delegations": Json.Array(dels.map(fn(d) d.to_json end))
       })
     )
   )

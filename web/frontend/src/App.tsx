@@ -50,6 +50,22 @@ interface SpeculationItem {
   status: string;
 }
 
+interface DelegationItem {
+  id: string;
+  parent_session_id: string;
+  child_session_id: string;
+  role: string;
+  prompt: string;
+  budget_usd?: string;
+  world_id?: string | null;
+  depth?: number;
+  status: string;
+  summary?: string;
+  cost_usd?: string;
+  "tainted?"?: boolean;
+  tainted?: boolean;
+}
+
 interface WorldDiffState {
   world_id: string;
   summary: string;
@@ -82,6 +98,7 @@ interface InertiaPayload {
     peek?: string;
     worlds?: WorldRec[];
     memories?: MemoryHit[];
+    delegations?: DelegationItem[];
   };
 }
 
@@ -125,6 +142,9 @@ export function App(): React.ReactElement {
   >([]);
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [speculations, setSpeculations] = useState<SpeculationItem[]>([]);
+  const [delegations, setDelegations] = useState<DelegationItem[]>(
+    initial.props?.delegations ?? [],
+  );
   const [selectedDiff, setSelectedDiff] = useState<WorldDiffState | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
@@ -176,6 +196,13 @@ export function App(): React.ReactElement {
       if (rsp.ok) {
         const dsp = (await rsp.json()) as { speculations?: SpeculationItem[] };
         if (dsp.speculations) setSpeculations(dsp.speculations);
+      }
+      const rdl = await fetch(`/api/sessions/${encodeURIComponent(sid)}/delegations`);
+      if (rdl.ok) {
+        const ddl = (await rdl.json()) as { delegations?: DelegationItem[] };
+        if (ddl.delegations) setDelegations(ddl.delegations);
+      } else {
+        setDelegations([]);
       }
     } catch {
       // Ignore transient daemon poll error
@@ -325,6 +352,21 @@ export function App(): React.ReactElement {
       void refreshSessionsAndEvents(activeSessionId);
       setStatusMsg("Live SSE: Speculation branch updated");
     };
+    const onDelegationEvent = (ev: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(ev.data) as DelegationItem;
+        if (parsed.id) {
+          setDelegations((prev) =>
+            prev.some((d) => d.id === parsed.id)
+              ? prev.map((d) => (d.id === parsed.id ? parsed : d))
+              : [...prev, parsed],
+          );
+          setStatusMsg(`Sub-agent ${parsed.role} (${parsed.id}): ${parsed.status}`);
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    };
 
     es.addEventListener("mosh.turn", onTurn as EventListener);
     es.addEventListener("mosh.token.delta", onTokenDelta as EventListener);
@@ -340,6 +382,8 @@ export function App(): React.ReactElement {
     es.addEventListener("mosh.approval.decided", onApprovalDecided);
     es.addEventListener("mosh.folio.folded", onFolioFolded);
     es.addEventListener("mosh.speculate.updated", onSpeculateUpdated);
+    es.addEventListener("mosh.delegation.started", onDelegationEvent as EventListener);
+    es.addEventListener("mosh.delegation.completed", onDelegationEvent as EventListener);
     es.addEventListener("mosh.recon.indexed", onIndexed);
     es.addEventListener("mosh.world.landed", onWorld);
     es.addEventListener("mosh.world.dropped", onWorld);
@@ -595,6 +639,36 @@ export function App(): React.ReactElement {
               )}
             </section>
           )}
+          <section className="card" style={{ gridColumn: "1 / -1" }}>
+            <h3>Child Delegations ({delegations.length})</h3>
+            {delegations.length === 0 ? (
+              <p className="mono">No scoped sub-agent delegations recorded for {activeSessionId}.</p>
+            ) : (
+              delegations.map((d) => {
+                const tainted = d.tainted ?? d["tainted?"] ?? false;
+                return (
+                  <div
+                    key={d.id}
+                    className="mono"
+                    style={{
+                      marginBottom: 8,
+                      paddingLeft: (Math.max(1, d.depth ?? 1) - 1) * 18,
+                    }}
+                  >
+                    <strong>
+                      [{d.role}] {d.id}
+                    </strong>{" "}
+                    [{d.status}] | cost=${d.cost_usd ?? "0"} / cap=${d.budget_usd ?? "0"}
+                    {d.world_id ? ` | world=${d.world_id}` : ""}
+                    {tainted ? " [TAINTED]" : ""} — {d.prompt}
+                    {d.summary ? (
+                      <div style={{ opacity: 0.8, marginTop: 2 }}>{d.summary}</div>
+                    ) : null}
+                  </div>
+                );
+              })
+            )}
+          </section>
           <section className="card" style={{ gridColumn: "1 / -1" }}>
             <h3>Live SSE Stream ({events.length} events)</h3>
             {events.length === 0 ? (

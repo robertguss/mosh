@@ -26,9 +26,9 @@ use crate::app::{
     SessionsPickerState,
 };
 use crate::client::{
-    CompleteReplyDto, CostBreakdownDto, DaemonClient, FoldReply, GitStatusDto, IndexReply,
-    LandWorldReply, McpServerDto, RunTurnReply, RunWorldReply, SessionMessageDto, SessionSummary,
-    SpeculationDto, StreamMessage, TurnMessageDto,
+    CompleteReplyDto, CostBreakdownDto, DaemonClient, DelegationDto, FoldReply, GitStatusDto,
+    IndexReply, LandWorldReply, McpServerDto, RunTurnReply, RunWorldReply, SessionMessageDto,
+    SessionSummary, SpeculationDto, StreamMessage, TurnMessageDto,
 };
 
 #[derive(Debug)]
@@ -61,6 +61,7 @@ enum UiEvent {
     McpApproved(Result<Vec<McpServerDto>, String>),
     SpeculationDone(Result<SpeculationDto, String>),
     WorldWinnerLanded(Result<LandWorldReply, String>),
+    DelegationsLoaded(Result<Vec<DelegationDto>, String>),
 }
 
 /// Builds color-coded wrapped chat lines from persisted conversation history and live status.
@@ -437,11 +438,12 @@ pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
         );
     frame.render_widget(orient, right[0]);
 
-    // Panel 3: Speculative Worlds & Events summary
+    // Panel 3: Speculative Worlds, Sub-Agents & Events summary
     let w_border = border_style(app.focus == ActivePanel::Worlds);
     let selected_world = app.selected_world.min(app.worlds.len().saturating_sub(1));
-    let w_items: Vec<ListItem<'_>> = if !app.worlds.is_empty() {
-        app.worlds
+    let w_items: Vec<ListItem<'_>> = if !app.worlds.is_empty() || !app.delegations.is_empty() {
+        let mut items: Vec<ListItem<'_>> = app
+            .worlds
             .iter()
             .enumerate()
             .map(|(idx, w)| {
@@ -459,7 +461,31 @@ pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
                     style,
                 )))
             })
-            .collect()
+            .collect();
+        for d in app.delegations.iter().rev().take(4).rev() {
+            let taint_tag = if d.tainted { " [TAINT]" } else { "" };
+            let world_tag = d
+                .world_id
+                .as_deref()
+                .map(|wid| format!(" w={wid}"))
+                .unwrap_or_default();
+            let d_style = if d.status == "running" {
+                Style::default().fg(Color::Yellow)
+            } else if d.tainted || d.status.starts_with("failed") || d.status.starts_with("blocked")
+            {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!(
+                    "  └ {}:{} [{} | ${}{world_tag}]{taint_tag}",
+                    d.role, d.id, d.status, d.cost_usd
+                ),
+                d_style,
+            ))));
+        }
+        items
     } else if !app.events.is_empty() {
         app.events
             .iter()
@@ -477,7 +503,9 @@ pub fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
     } else {
         vec![ListItem::new(Line::from("No open worlds or events yet."))]
     };
-    let worlds_title = if app.worlds.is_empty() {
+    let worlds_title = if !app.delegations.is_empty() {
+        "3. Worlds & Sub-Agents (v/l/d)"
+    } else if app.worlds.is_empty() {
         "3. Worlds & Activity"
     } else {
         "3. Worlds (v=Diff l=Land d=Drop)"
@@ -1066,6 +1094,17 @@ fn spawn_cost_job(client: DaemonClient, session_id: String, ui_tx: SyncSender<Ui
         });
 }
 
+fn spawn_delegations_job(client: DaemonClient, session_id: String, ui_tx: SyncSender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("mosh-dels".to_string())
+        .spawn(move || {
+            let res = client
+                .list_delegations(&session_id)
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiEvent::DelegationsLoaded(res));
+        });
+}
+
 fn spawn_complete_job(
     client: DaemonClient,
     prefix_start: usize,
@@ -1264,6 +1303,9 @@ fn refresh_snapshot(client: &DaemonClient, app: &mut AppState) {
     if let Ok(specs) = client.list_speculations(&app.session_id) {
         app.active_speculation = specs.into_iter().last();
     }
+    if let Ok(dels) = client.list_delegations(&app.session_id) {
+        app.delegations = dels;
+    }
 }
 
 fn find_spec_id(app: &AppState, world_id: &str) -> Option<String> {
@@ -1350,6 +1392,7 @@ fn switch_session(client: &DaemonClient, app: &mut AppState, bind: &SessionBind,
     app.session_id = next_id;
     app.messages.clear();
     app.events.clear();
+    app.delegations.clear();
     app.streaming_buf.clear();
     app.active_tools.clear();
     app.pending_user_prompt = None;
@@ -1453,12 +1496,18 @@ fn run_event_loop(
                     app.status_line = format!("Compact failed: {err}");
                 }
                 UiEvent::CostLoaded(Ok(c)) => {
+                    let del_part = if c.delegation_cost_usd.is_empty() {
+                        "0"
+                    } else {
+                        c.delegation_cost_usd.as_str()
+                    };
                     let summary = format!(
-                        "[Cost Breakdown: {} ({})]\nTotal: ${} USD (RLM sub-calls: ${})\nTokens: in={} out={} cache_read={} cache_write={} (cache hit {}%)\nEstimated cache savings: ${} USD | Folios compacted: {}",
+                        "[Cost Breakdown: {} ({})]\nTotal: ${} USD (RLM sub-calls: ${} | delegations: ${})\nTokens: in={} out={} cache_read={} cache_write={} (cache hit {}%)\nEstimated cache savings: ${} USD | Folios compacted: {}",
                         c.session_id,
                         c.model_id,
                         c.total_usd,
                         c.rlm_cost_usd,
+                        del_part,
                         c.input_tokens,
                         c.output_tokens,
                         c.cache_read_tokens,
@@ -1475,6 +1524,55 @@ fn run_event_loop(
                 }
                 UiEvent::CostLoaded(Err(err)) => {
                     app.status_line = format!("Cost lookup failed: {err}");
+                }
+                UiEvent::DelegationsLoaded(Ok(dels)) => {
+                    app.delegations = dels.clone();
+                    if dels.is_empty() {
+                        append_system_note(
+                            app,
+                            format!(
+                                "[Delegations: {}]\nNo child delegations recorded.",
+                                app.session_id
+                            ),
+                        );
+                        app.status_line = "No child delegations recorded".to_string();
+                    } else {
+                        let rows: Vec<String> = dels
+                            .iter()
+                            .map(|d| {
+                                let indent =
+                                    "  ".repeat(usize::try_from(d.depth.max(0)).unwrap_or(0));
+                                let taint_tag = if d.tainted { " [TAINTED]" } else { "" };
+                                let w_tag = d
+                                    .world_id
+                                    .as_deref()
+                                    .map(|w| format!(" world={w}"))
+                                    .unwrap_or_default();
+                                format!(
+                                    "{indent}└─ {} [{} | {} | ${}/{}${w_tag}]{taint_tag}: {}",
+                                    d.id,
+                                    d.role,
+                                    d.status,
+                                    d.cost_usd,
+                                    d.budget_usd,
+                                    truncate_line(&d.prompt, 72)
+                                )
+                            })
+                            .collect();
+                        append_system_note(
+                            app,
+                            format!(
+                                "[Delegations: {} ({})]\n{}",
+                                app.session_id,
+                                dels.len(),
+                                rows.join("\n")
+                            ),
+                        );
+                        app.status_line = format!("Loaded {} delegation(s)", dels.len());
+                    }
+                }
+                UiEvent::DelegationsLoaded(Err(err)) => {
+                    app.status_line = format!("Delegation lookup failed: {err}");
                 }
                 UiEvent::CompleteLoaded {
                     prefix_start,
@@ -1931,7 +2029,7 @@ fn run_event_loop(
                         break;
                     } else if raw == "/help" {
                         app.status_line =
-                            "/diff /status /compact /cost /speculate /mcp /steer /undo /sessions /model /quit"
+                            "/diff /status /compact /cost /delegations /speculate /mcp /steer /undo /sessions /model /quit"
                                 .to_string();
                     } else if raw == "/cancel" {
                         if app.busy && !app.cancelling {
@@ -1962,6 +2060,13 @@ fn run_event_loop(
                     } else if raw == "/cost" {
                         app.status_line = "Fetching session cost breakdown...".to_string();
                         spawn_cost_job(client.clone(), app.session_id.clone(), ui_tx.clone());
+                    } else if raw == "/delegations" {
+                        app.status_line = "Loading child delegation tree...".to_string();
+                        spawn_delegations_job(
+                            client.clone(),
+                            app.session_id.clone(),
+                            ui_tx.clone(),
+                        );
                     } else if raw == "/mcp" {
                         app.status_line = "Loading .mosh/mcp.json servers...".to_string();
                         spawn_mcp_list_job(client.clone(), ui_tx.clone());

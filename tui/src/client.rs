@@ -270,6 +270,9 @@ pub struct CostBreakdownDto {
     /// USD spent on Mo-RLM sub-LM queries.
     #[serde(default)]
     pub rlm_cost_usd: String,
+    /// USD spent across scoped child delegations.
+    #[serde(default)]
+    pub delegation_cost_usd: String,
     /// Estimated USD saved from prompt caching.
     #[serde(default)]
     pub estimated_cache_savings_usd: String,
@@ -497,6 +500,63 @@ pub struct LandWorldReply {
     /// Workspace-relative file paths updated/created/deleted on land.
     #[serde(default)]
     pub touched: Vec<String>,
+}
+
+/// Scoped child sub-agent delegation record returned by `/api/sessions/:id/delegations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationDto {
+    /// Delegation identifier (`del_...`).
+    pub id: String,
+    /// Owning parent session identifier.
+    #[serde(default)]
+    pub parent_session_id: String,
+    /// Dedicated child session identifier.
+    #[serde(default)]
+    pub child_session_id: String,
+    /// Scoped role (`research`, `implement`, `verify`).
+    #[serde(default)]
+    pub role: String,
+    /// Task prompt delegated to the child.
+    #[serde(default)]
+    pub prompt: String,
+    /// Allocated USD budget cap.
+    #[serde(default, deserialize_with = "deserialize_decimal_string")]
+    pub budget_usd: String,
+    /// Optional isolated speculative world identifier.
+    #[serde(default)]
+    pub world_id: Option<String>,
+    /// Nesting depth (`1..=2`).
+    #[serde(default)]
+    pub depth: i64,
+    /// Current lifecycle status (`running`, `completed`, `completed_tainted`, `failed`, ...).
+    #[serde(default)]
+    pub status: String,
+    /// Redacted summary / child reply.
+    #[serde(default)]
+    pub summary: String,
+    /// Exact decimal USD spent executing this child delegation.
+    #[serde(default, deserialize_with = "deserialize_decimal_string")]
+    pub cost_usd: String,
+    /// Monotonic untrusted taint flag inherited or acquired by child.
+    #[serde(default, rename = "tainted?", alias = "tainted")]
+    pub tainted: bool,
+    /// ISO-8601 creation timestamp.
+    #[serde(default)]
+    pub created_at: String,
+    /// Optional ISO-8601 completion timestamp.
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+/// Response returned by `GET /api/sessions/:id/delegations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationsListReply {
+    /// Parent session identifier.
+    #[serde(default)]
+    pub session_id: String,
+    /// Recorded child delegations sorted by ID.
+    #[serde(default)]
+    pub delegations: Vec<DelegationDto>,
 }
 
 /// Turn event item returned by `/api/sessions/:id/events`.
@@ -748,6 +808,17 @@ impl DaemonClient {
         let body = self.request("GET", &format!("/api/sessions/{session_id}/events"), None)?;
         let rep: EventsReply = serde_json::from_str(&body)?;
         Ok(rep.events)
+    }
+
+    /// Lists scoped child sub-agent delegations via `GET /api/sessions/:id/delegations`.
+    pub fn list_delegations(&self, session_id: &str) -> Result<Vec<DelegationDto>, MoshError> {
+        let body = self.request(
+            "GET",
+            &format!("/api/sessions/{session_id}/delegations"),
+            None,
+        )?;
+        let rep: DelegationsListReply = serde_json::from_str(&body)?;
+        Ok(rep.delegations)
     }
 
     /// Calls `GET /api/sessions/:id/messages`.

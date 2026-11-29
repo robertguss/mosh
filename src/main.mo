@@ -50,6 +50,8 @@ api
     get "/:id/events" Server.session_events
     get "/:id/messages" Server.session_messages
     get "/:id/stream" Server.session_stream
+    get "/:id/delegations" Server.list_session_delegations
+    post "/:id/delegations" Worker.run_session_delegation
     post "/:id/inbox" Server.post_inbox
     post "/:id/run" Worker.run_session_prompt
   end

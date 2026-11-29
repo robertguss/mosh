@@ -1,10 +1,11 @@
-## Mosh Single-File MoDB Schema (`.mosh/state.modb`, v2):
+## Mosh Single-File MoDB Schema (`.mosh/state.modb`, v3):
 ## Unifies sessions, append-only turn events, offloaded blobs, deterministic folios,
-## durable queue/steer inbox items, MCP pins, approvals, fold cursors, and speculations
-## inside one ACID file, alongside lock-free per-session cancellation flags.
+## durable queue/steer inbox items, MCP pins, approvals, fold cursors, speculations,
+## and scoped sub-agent delegations inside one ACID file, alongside lock-free cancel flags.
 module Store.Schema
 expose state_file_path,
 schema,
+schema_v2,
 schema_v1,
 sessions_table,
 turns_table,
@@ -41,6 +42,8 @@ approval_grants_by_session_index,
 fold_cursors_table,
 speculations_table,
 speculations_by_session_index,
+delegations_table,
+delegations_by_parent_index,
 cancel_flag_path,
 is_cancel_requested?,
 set_cancel_flag,
@@ -56,6 +59,7 @@ use Types{
   CodeEdgeRec,
   CodeFileRec,
   CodeSymbolRec,
+  DelegationRec,
   ExtensionRec,
   FoldCursorRec,
   FolioEntry,
@@ -81,12 +85,20 @@ fn schema_v1() : Schema
   )
 end
 
-fn schema() : Schema
+fn schema_v2() : Schema
   Ledger.schema(2).with_require_reason(false).with_migration(
     Ledger.migration(1, "initialize mosh schema", fn(tx) Ok(tx) end)
   ).with_migration(
     Ledger.migration(2, "add approvals, fold cursors, and speculations", fn(tx) Ok(tx) end)
   )
+end
+
+fn schema() : Schema
+  Ledger.schema(3).with_require_reason(false).with_migration(
+    Ledger.migration(1, "initialize mosh schema", fn(tx) Ok(tx) end)
+  ).with_migration(
+    Ledger.migration(2, "add approvals, fold cursors, and speculations", fn(tx) Ok(tx) end)
+  ).with_migration(Ledger.migration(3, "add scoped sub-agent delegations", fn(tx) Ok(tx) end))
 end
 
 fn sessions_table() : Table(Text, SessionMeta)
@@ -236,6 +248,14 @@ fn speculations_table() : Table(Text, SpeculationRec)
   Table.text_key[SpeculationRec]("mosh_speculations").with_index(speculations_by_session_index())
 end
 
+fn delegations_by_parent_index() : Index(Text, DelegationRec, Text)
+  Table.text_index[Text, DelegationRec]("mosh_delegations_by_parent", fn(d) d.parent_session_id end)
+end
+
+fn delegations_table() : Table(Text, DelegationRec)
+  Table.text_key[DelegationRec]("mosh_delegations").with_index(delegations_by_parent_index())
+end
+
 fn sanitize_flag_id(session_id: Text) : Text
   session_id.replace("/", "_").replace("..", "_").replace(" ", "_").trim
 end
@@ -280,13 +300,21 @@ fn open_state(files: Files, path: Text, now: Time) : Result(Db, LedgerError)
   Ledger.open(files, path, schema(), now)
 end
 
-## Opens existing store read-only via `ReadFiles`, tolerating pre-migration v1 databases cleanly.
+## Opens existing store read-only via `ReadFiles`, tolerating pre-migration v1/v2 databases cleanly.
 fn open_state_ro(rf: ReadFiles, path: Text) : Result(Db, LedgerError)
   case Ledger.open_read_only(rf, path, schema())
     Ok(db): Ok(db)
     Error(le):
       if le is Ledger.InvalidMigration(reason: _)
-        Ledger.open_read_only(rf, path, schema_v1())
+        case Ledger.open_read_only(rf, path, schema_v2())
+          Ok(db2): Ok(db2)
+          Error(le2):
+            if le2 is Ledger.InvalidMigration(reason: _)
+              Ledger.open_read_only(rf, path, schema_v1())
+            else
+              Error(le2)
+            end
+        end
       else
         Error(le)
       end

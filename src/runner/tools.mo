@@ -70,7 +70,7 @@ fn make_tool_def(name: Text, desc: Text, props: Map(Text, Json), req: List(Text)
   })
 end
 
-## Stable ordered schema for Mosh's 10 surgical, LSP, MCP & reasoning tools (hashed by `CachePhysics`).
+## Stable ordered schema for Mosh's 12 surgical, LSP, MCP, delegation & extension tools.
 ## Property names strictly obey Anthropic's `^[a-zA-Z0-9_.-]{1,64}$` constraint.
 fn tool_schemas_json() : List(Json)
   str_arr = Json.Object({
@@ -203,6 +203,29 @@ fn tool_schemas_json() : List(Json)
         "tool_name": Json.Object({"type": Json.String("string")}),
         "query": Json.Object({"type": Json.String("string")}),
         "arguments_json": Json.Object({"type": Json.String("string")})
+      },
+      ["action"]
+    ),
+    make_tool_def(
+      "delegate",
+      "Spawn a scoped, budget-bounded sub-agent (role=research|implement|verify) with optional isolated world projection and inherited taint.",
+      {
+        "role": Json.Object({"type": Json.String("string")}),
+        "task": Json.Object({"type": Json.String("string")}),
+        "isolated_world": Json.Object({"type": Json.String("boolean")}),
+        "max_cost_usd": Json.Object({"type": Json.String("number")}),
+        "max_steps": Json.Object({"type": Json.String("integer")})
+      },
+      ["role", "task"]
+    ),
+    make_tool_def(
+      "ext",
+      "List, inspect/propose, or run admin-approved self-growing Mo extensions inside confined sandboxes (`list`, `propose`, `run`).",
+      {
+        "action": Json.Object({"type": Json.String("string")}),
+        "id": Json.Object({"type": Json.String("string")}),
+        "module_path": Json.Object({"type": Json.String("string")}),
+        "args_json": Json.Object({"type": Json.String("string")})
       },
       ["action"]
     )
@@ -2133,6 +2156,19 @@ fn dispatch_tool_internal(
       cmd,
       net_opt,
       mosh_bin,
+      vault,
+      now
+    )
+  else if call.name == "delegate"
+    return shape_and_record(
+      db0,
+      session_id,
+      seq0,
+      call,
+      "delegate tool must execute through Runner.Loop orchestration",
+      true,
+      false,
+      [],
       vault,
       now
     )

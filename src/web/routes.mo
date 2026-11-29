@@ -24,6 +24,7 @@ use Modb.Table
 use Recon.Graph
 use Recon.Memory
 use Recon.Orient
+use Runner.Delegate
 use Store.Schema
 use Store.Sessions
 
@@ -130,6 +131,10 @@ fn session_show(req: Api.Request, id: Text, rf: ReadFiles, env: Env) : Result(
   folios = try Sessions.list_folios(db, id).map_error(
     fn(se) WebStorageErr(reason: Sessions.to_text(se)) end
   )
+  dels = case Delegate.list_delegations(db, id)
+    Ok(ds): ds
+    Error(_): []
+  end
   Ok(
     Inertia.render(
       req,
@@ -138,7 +143,8 @@ fn session_show(req: Api.Request, id: Text, rf: ReadFiles, env: Env) : Result(
       {
         "session": sess.to_json,
         "events": Json.Array(evs.map(fn(e) e.to_json end)),
-        "folios": Json.Array(folios.map(fn(f) f.to_json end))
+        "folios": Json.Array(folios.map(fn(f) f.to_json end)),
+        "delegations": Json.Array(dels.map(fn(d) d.to_json end))
       },
       shared_props(viewer)
     )

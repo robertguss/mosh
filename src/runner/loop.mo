@@ -16,10 +16,12 @@ run_step_with_bus,
 run_until_paused,
 run_until_paused_with_bus,
 resume_after_approval,
-run_world_scoped_turn
+run_world_scoped_turn,
+run_delegated_child_api
 use Command
 use Context.CachePhysics{CacheGateVerdict, PrefixAnchor}
 use Context.Folio
+use Context.Shaper
 use Daemon.SseBus
 use Json
 use Modb.Ledger{Db}
@@ -27,6 +29,7 @@ use Modb.Table
 use Providers.Client
 use Providers.Pricing
 use Recon.Orient
+use Runner.Delegate
 use Runner.Inbox
 use Runner.Tools{ToolDispatchOutcome}
 use Security.Approvals
@@ -37,6 +40,7 @@ use Store.Taint
 use Types{
   AgentStepOutcome,
   ApprovalStatus,
+  DelegationRec,
   FoldCursorRec,
   InboxKind,
   ModelSpec,
@@ -51,11 +55,13 @@ use Types{
   ToolResult,
   TurnEvent,
   TurnMessage,
+  WorldWorkspaceRec,
   add_usage,
   approval_status_to_text,
   empty_usage
 }
 use Uniforms.Registry
+use Worlds.Projection
 
 struct LoopState
   session_id: Text
@@ -71,9 +77,11 @@ struct LoopState
   folded_up_to_seq: Int
   auto_approve?: Bool
   mosh_bin: Text
+  delegation_depth: Int
+  allowed_tools: Option(List(Text))
 end
 
-## Builds Mosh's cache-anchored session system prompt combining 10-tool engineering rules
+## Builds Mosh's cache-anchored session system prompt combining 12-tool engineering rules
 ## and the live Recon-in-MoDB `PEEK` orientation snapshot.
 fn build_session_system_prompt(db: Db, files: Files, cmd: Command) : Text
   uniforms = Registry.detect_uniforms(files, cmd)
@@ -87,7 +95,8 @@ fn build_session_system_prompt(db: Db, files: Files, cmd: Command) : Text
     "4. Verification Discipline: Run `verify(program, args)` (`mo`, `cargo`, `npm`, `pytest`, `git`) after code edits and report only exact observed output and counts. Never fabricate file paths, symbols, or test results.",
     "5. Context Offloading & Mo-RLM: Oversized tool outputs are losslessly offloaded to MoDB blobs (`ref_id`). Use `ctx_query(mode=\"get\"|\"search\"|\"script\"|\"sub_lm\", ...)` cleanly.",
     "6. Verified Memory & Speculative Worlds: Use `memory(action=\"search\"|\"save\"|\"verify\", ...)` for drift-checked architectural decisions/patterns/dead ends, and `world(action=\"list\"|\"open\"|\"diff\"|\"land\"|\"drop\"|\"undo\", ...)` for isolated worktrees or checkpoint rollback.",
-    "7. Governance, Approvals & MCP: `AGENTS.md` and `SKILL.md` rules auto-load on directory touch. External MCP servers are accessed through `mcp(action=\"list\"|\"search\"|\"call\", ...)` under SHA-256 pinning and mandatory taint tracking. Risky actions may prompt for user confirmation."
+    "7. Governance, Approvals & MCP: `AGENTS.md` and `SKILL.md` rules auto-load on directory touch. External MCP servers are accessed through `mcp(action=\"list\"|\"search\"|\"call\", ...)` under SHA-256 pinning and mandatory taint tracking. Risky actions may prompt for user confirmation.",
+    "8. Scoped Sub-Agents & Extensions: Use `delegate(role=\"research\"|\"implement\"|\"verify\", task, isolated_world?, max_cost_usd?)` to delegate bounded child subtasks, and `ext(action=\"list\"|\"propose\"|\"run\", ...)` for sandboxed admin-approved Mo extensions."
   ].join("\n")
   "#{rules}\n\n#{peek}"
 end
@@ -112,7 +121,9 @@ fn init_state(
     spent_rlm_usd: 0.to_decimal,
     folded_up_to_seq: 0,
     auto_approve?: false,
-    mosh_bin: "mosh"
+    mosh_bin: "mosh",
+    delegation_depth: 0,
+    allowed_tools: None
   )
 end
 
@@ -211,6 +222,15 @@ fn rehydrate_state(db: Db, session_id: Text, default_system_prompt: Text) : Resu
     Error(_): Unit
   end
 
+  var del_spent = 0.to_decimal
+  case Delegate.list_delegations(db, session_id)
+    Ok(dels):
+      for drec in dels
+        del_spent += drec.cost_usd
+      end
+    Error(_): Unit
+  end
+
   schemas_txt = Tools.tool_schemas_canonical_text()
   total_usage = TokenUsage(
     input_tokens: sess.total_input_tokens,
@@ -228,11 +248,13 @@ fn rehydrate_state(db: Db, session_id: Text, default_system_prompt: Text) : Resu
       seen_governance: seen_gov,
       next_seq: max_ev_seq + 1,
       total_usage: total_usage,
-      spent_usd: sess.total_cost_usd + rlm_spent,
+      spent_usd: sess.total_cost_usd + rlm_spent + del_spent,
       spent_rlm_usd: rlm_spent,
       folded_up_to_seq: max_folio_seq,
       auto_approve?: false,
-      mosh_bin: "mosh"
+      mosh_bin: "mosh",
+      delegation_depth: 0,
+      allowed_tools: None
     )
   )
 end
@@ -678,6 +700,484 @@ fn inject_discovered_governance(
   (db, st, gov_msgs)
 end
 
+fn parse_json_decimal(obj: Json, key: Text) : Option(Decimal)
+  case obj.get(key)
+    Some(Json.String(s)): s.trim.to_decimal
+    Some(v) if v is Json.Number(_): v.to_text.trim.to_decimal
+    Some(_) | None: None
+  end
+end
+
+fn filtered_tool_schemas(allowed_opt: Option(List(Text))) : List(Json)
+  all = Tools.tool_schemas_json()
+  case allowed_opt
+    None: all
+    Some(allow): all.filter(fn(t)
+      name = t.text_at("name") or ""
+      allow.contains?(name)
+    end)
+  end
+end
+
+fn schemas_canonical_for(allowed_opt: Option(List(Text))) : Text
+  case allowed_opt
+    None: Tools.tool_schemas_canonical_text()
+    Some(_): Json.Array(filtered_tool_schemas(allowed_opt)).to_text
+  end
+end
+
+fn record_shaped_tool_output(
+  db0: Db,
+  st0: LoopState,
+  tc: ToolCall,
+  raw_output: Text,
+  ev_kind: Text,
+  err?: Bool,
+  tainted?: Bool,
+  vault: Capseal.Vault,
+  now: Time
+) : (Db, LoopState, ToolResult)
+  clean = Capseal.redact_secrets(vault, raw_output)
+  shaped = Shaper.shape_output(
+    st0.session_id,
+    st0.next_seq,
+    tc.name,
+    clean,
+    tainted?,
+    Shaper.default_config(),
+    now
+  )
+  var db = db0
+  var st = st0
+  var off_ref = None
+  case shaped.offloaded
+    Some(blob):
+      off_ref = Some(blob.ref_id)
+      case Sessions.store_blob(db, blob)
+        Ok(d1): db = d1
+        Error(_): Unit
+      end
+      (db_b, st_b) = record_loop_event(
+        db,
+        st,
+        "blob_offload",
+        blob.ref_id,
+        empty_usage(),
+        0.to_decimal,
+        tainted?,
+        now
+      )
+      db = db_b
+      st = st_b
+    None: Unit
+  end
+  ev_summary = if err?: truncate_preview(clean, 140) else: tc.name
+  (db_e, st_e) = record_loop_event(
+    db,
+    st,
+    if err?: "error" else: ev_kind,
+    ev_summary,
+    empty_usage(),
+    0.to_decimal,
+    tainted?,
+    now
+  )
+  tr = ToolResult(
+    call_id: tc.id,
+    name: tc.name,
+    output: shaped.inline_text,
+    error?: err?,
+    offload_ref: off_ref,
+    tainted?: tainted?
+  )
+  (db_e, st_e, tr)
+end
+
+struct DelegateExecResult
+  db: Db
+  child_st: LoopState
+  outcome: AgentStepOutcome
+  tainted?: Bool
+  diff_note: Text
+end
+
+fn outcome_to_delegation_summary(out: AgentStepOutcome, max_steps: Int, tainted?: Bool) : (
+  Text,
+  Text,
+  Bool
+)
+  case out
+    Finished(reply: r, usage: _, cost: _): (
+      if tainted?: "completed_tainted" else: "completed",
+      r,
+      false
+    )
+    Continued(tool_count: n, usage: _, cost: _): (
+      "completed",
+      "child delegation reached max_steps=#{max_steps} after #{n} tool calls",
+      false
+    )
+    StoppedBudget(spent_usd: s, limit_usd: l): (
+      "budget_stopped",
+      "child delegation budget exceeded ($#{s.to_text} >= $#{l.to_text})",
+      true
+    )
+    BlockedSecurity(reason: r): ("blocked_security", "child blocked by security: #{r}", true)
+    PausedDiscovery(new_files: fs): (
+      "completed",
+      "child discovered governance files: #{fs.join(", ")}",
+      false
+    )
+    PausedApproval(approval_id: aid, tool_name: tname, risk_reason: rr): (
+      "paused_approval",
+      "child paused for approval #{aid} (#{tname}): #{rr}",
+      true
+    )
+    Cancelled(partial_reply: p): ("cancelled", "child cancelled: #{p}", true)
+    FailedStep(reason: r): ("failed", r, true)
+  end
+end
+
+fn execute_delegated_child(
+  db0: Db,
+  del_rec: DelegationRec,
+  parent_cfg: SessionConfig,
+  ws_opt: Option(WorldWorkspaceRec),
+  files: Files,
+  cmd: Command,
+  net: Network,
+  vault: Capseal.Vault,
+  bus: SseBus.Publisher,
+  mosh_bin: Text,
+  max_steps: Int,
+  parent_auto_approve?: Bool,
+  now: Time
+) : DelegateExecResult
+  child_cfg = Delegate.build_child_config(parent_cfg, del_rec.budget_usd)
+  allow = Delegate.allowed_tools_for_role(del_rec.role, del_rec.depth)
+  allow_opt = Some(allow)
+  schemas_txt = schemas_canonical_for(allow_opt)
+
+  case ws_opt
+    Some(ws):
+      ws_files = files.within(ws.workspace_path)
+      ws_cmd = cmd.within(ws.workspace_path)
+      ws_db_path = ".mosh/worlds/#{ws.world_id}.run.modb"
+      if files.exists?(ws_db_path)
+        _rm0 = files.remove(ws_db_path)
+      end
+      var ws_db = case Schema.open_state(files, ws_db_path, now)
+        Ok(d): d
+        Error(le): return DelegateExecResult(
+          db: db0,
+          child_st: init_state(del_rec.child_session_id, child_cfg, "error", []),
+          outcome: FailedStep(reason: "delegated world db init error: #{le.to_text}"),
+          tainted?: del_rec.tainted?,
+          diff_note: ""
+        )
+      end
+      case Sessions.create_session(
+        ws_db,
+        del_rec.child_session_id,
+        del_rec.id,
+        child_cfg,
+        Some(ws.world_id),
+        Some(del_rec.parent_session_id),
+        now
+      )
+        Ok(sp): ws_db = sp.0
+        Error(_): Unit
+      end
+      if del_rec.tainted?
+        case Taint.ensure_session(ws_db, del_rec.child_session_id, now)
+          Ok(tp):
+            case Taint.record_untrusted(
+              tp.0,
+              del_rec.child_session_id,
+              "inherited:#{del_rec.parent_session_id}",
+              now
+            )
+              Ok(tp2): ws_db = tp2.0
+              Error(_): ws_db = tp.0
+            end
+          Error(_): Unit
+        end
+      end
+      case Inbox.enqueue(
+        ws_db,
+        "inb_#{del_rec.id}_1",
+        del_rec.child_session_id,
+        Queue,
+        "delegate",
+        del_rec.prompt,
+        1,
+        now
+      )
+        Ok(ip): ws_db = ip.0
+        Error(_): Unit
+      end
+      child_sys = build_session_system_prompt(ws_db, ws_files, ws_cmd)
+      var child_st = init_state(del_rec.child_session_id, child_cfg, child_sys, [])
+      child_st.anchor = CachePhysics.anchor_prefix(child_sys, schemas_txt)
+      child_st.auto_approve? = true
+      child_st.mosh_bin = mosh_bin
+      child_st.delegation_depth = del_rec.depth
+      child_st.allowed_tools = allow_opt
+      (ws_db_end, child_st_end, out) = run_until_paused_with_bus(
+        ws_db,
+        child_st,
+        net,
+        ws_files,
+        ws_cmd,
+        vault,
+        bus,
+        max_steps,
+        now
+      )
+      msg_taint? = child_st_end.messages.any?(fn(m) m.tainted? end)
+      db_taint? = case Taint.ensure_session(ws_db_end, del_rec.child_session_id, now)
+        Ok(tp): Taint.session_tainted?(tp.1)
+        Error(_): false
+      end
+      if files.exists?(ws_db_path)
+        _rm1 = files.remove(ws_db_path)
+      end
+      (diff_sum, _diff_body) = case Projection.diff_speculative_world(db0, files, ws.world_id)
+        Ok(p): p
+        Error(_): ("no diff", "")
+      end
+      DelegateExecResult(
+        db: db0,
+        child_st: child_st_end,
+        outcome: out,
+        tainted?: del_rec.tainted? or msg_taint? or db_taint?,
+        diff_note: "world=#{ws.world_id} (#{diff_sum})"
+      )
+    None:
+      child_sys = build_session_system_prompt(db0, files, cmd)
+      sys_msg = TurnMessage(
+        role: System,
+        text: child_sys,
+        tool_calls: [],
+        tool_result: None,
+        tainted?: false,
+        cache_control: None
+      )
+      var db_in = case Sessions.append_messages(db0, del_rec.child_session_id, [sys_msg], now)
+        Ok(d_m): d_m
+        Error(_): db0
+      end
+      case Inbox.enqueue(
+        db_in,
+        "inb_#{del_rec.id}_1",
+        del_rec.child_session_id,
+        Queue,
+        "delegate",
+        del_rec.prompt,
+        1,
+        now
+      )
+        Ok(ip): db_in = ip.0
+        Error(_): Unit
+      end
+      var child_st = init_state(del_rec.child_session_id, child_cfg, child_sys, [])
+      child_st.anchor = CachePhysics.anchor_prefix(child_sys, schemas_txt)
+      child_st.auto_approve? = parent_auto_approve? or (del_rec.role != "implement")
+      child_st.mosh_bin = mosh_bin
+      child_st.delegation_depth = del_rec.depth
+      child_st.allowed_tools = allow_opt
+      (db_end, child_st_end, out) = run_until_paused_with_bus(
+        db_in,
+        child_st,
+        net,
+        files,
+        cmd,
+        vault,
+        bus,
+        max_steps,
+        now
+      )
+      msg_taint? = child_st_end.messages.any?(fn(m) m.tainted? end)
+      (db_tcheck, db_taint?) = case Taint.ensure_session(db_end, del_rec.child_session_id, now)
+        Ok(tp): (tp.0, Taint.session_tainted?(tp.1))
+        Error(_): (db_end, false)
+      end
+      DelegateExecResult(
+        db: db_tcheck,
+        child_st: child_st_end,
+        outcome: out,
+        tainted?: del_rec.tainted? or msg_taint? or db_taint?,
+        diff_note: ""
+      )
+  end
+end
+
+fn dispatch_delegate_tool(
+  db0: Db,
+  st0: LoopState,
+  tc: ToolCall,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  vault: Capseal.Vault,
+  bus: SseBus.Publisher,
+  step_idx: Int,
+  now: Time
+) : (Db, LoopState, TurnMessage, List(Text))
+  args = case Json.parse(tc.arguments_json)
+    Ok(v): v
+    Error(_): Json.Object({})
+  end
+  raw_role = args.text_at("role") or "research"
+  task = args.text_at("task") or ""
+  isolated? = args.bool_at("isolated_world") or (args.bool_at("isolated_world?") or false)
+  req_budget_opt = parse_json_decimal(args, "max_cost_usd")
+  max_steps = Int.max(1, Int.min(6, args.int_at("max_steps") or 4))
+
+  del_id = "del_#{st0.session_id}_#{st0.next_seq}"
+  prep = Delegate.prepare_delegation(
+    db0,
+    files,
+    cmd,
+    del_id,
+    st0.session_id,
+    st0.config,
+    st0.spent_usd,
+    st0.delegation_depth,
+    raw_role,
+    task,
+    isolated?,
+    req_budget_opt,
+    now
+  )
+  case prep
+    Error(de):
+      (db_err, st_err, tr_err) = record_shaped_tool_output(
+        db0,
+        st0,
+        tc,
+        Delegate.to_text(de),
+        "error",
+        true,
+        false,
+        vault,
+        now
+      )
+      SseBus.emit(
+        bus,
+        "session:#{st0.session_id}",
+        "mosh.tool.done",
+        Json.Object({
+          "session_id": Json.String(st0.session_id),
+          "step": Json.int(step_idx),
+          "call_id": Json.String(tc.id),
+          "name": Json.String(tc.name),
+          "ok": Json.Boolean(false),
+          "tainted": Json.Boolean(false),
+          "summary": Json.String(truncate_preview(tr_err.output, 140))
+        })
+      )
+      tmsg_err = TurnMessage(
+        role: Tool,
+        text: tr_err.output,
+        tool_calls: [],
+        tool_result: Some(tr_err),
+        tainted?: false,
+        cache_control: None
+      )
+      (db_err, st_err, tmsg_err, [])
+    Ok((db_p, del_rec, ws_opt)):
+      SseBus.emit(bus, "session:#{st0.session_id}", "mosh.delegation.started", del_rec.to_json)
+      dres = execute_delegated_child(
+        db_p,
+        del_rec,
+        st0.config,
+        ws_opt,
+        files,
+        cmd,
+        net,
+        vault,
+        bus,
+        st0.mosh_bin,
+        max_steps,
+        st0.auto_approve?,
+        now
+      )
+      var db = dres.db
+      var st = st0
+      st.spent_usd += dres.child_st.spent_usd
+      child_tainted? = dres.tainted?
+      if child_tainted?
+        case Taint.record_untrusted(db, st.session_id, "delegate:#{del_rec.id}", now)
+          Ok(tp): db = tp.0
+          Error(_): Unit
+        end
+      end
+      (status_txt, raw_sum, err?) = outcome_to_delegation_summary(
+        dres.outcome,
+        max_steps,
+        child_tainted?
+      )
+      clean_sum = Capseal.redact_secrets(vault, raw_sum)
+      (db_comp, final_rec) = case Delegate.complete_delegation(
+        db,
+        del_rec.id,
+        status_txt,
+        clean_sum,
+        dres.child_st.spent_usd,
+        child_tainted?,
+        now
+      )
+        Ok(pair): pair
+        Error(_): (db, del_rec)
+      end
+      db = db_comp
+      SseBus.emit(bus, "session:#{st.session_id}", "mosh.delegation.completed", final_rec.to_json)
+      world_line = if dres.diff_note.empty?
+        ""
+      else
+        "\n#{dres.diff_note}"
+      end
+      header = "[DELEGATION #{final_rec.id} | role=#{final_rec.role} | status=#{final_rec.status} | cost=$#{final_rec
+        .cost_usd.to_text} USD | tainted=#{final_rec.tainted?}]#{world_line}"
+      full_out = if clean_sum.empty?: header else: "#{header}\n#{clean_sum}"
+      (db_out, st_out, tr) = record_shaped_tool_output(
+        db,
+        st,
+        tc,
+        full_out,
+        "delegation_done",
+        err?,
+        child_tainted?,
+        vault,
+        now
+      )
+      SseBus.emit(
+        bus,
+        "session:#{st_out.session_id}",
+        "mosh.tool.done",
+        Json.Object({
+          "session_id": Json.String(st_out.session_id),
+          "step": Json.int(step_idx),
+          "call_id": Json.String(tc.id),
+          "name": Json.String(tc.name),
+          "ok": Json.Boolean(not tr.error?),
+          "tainted": Json.Boolean(tr.tainted?),
+          "summary": Json.String(truncate_preview(tr.output, 140))
+        })
+      )
+      tmsg = TurnMessage(
+        role: Tool,
+        text: tr.output,
+        tool_calls: [],
+        tool_result: Some(tr),
+        tainted?: tr.tainted?,
+        cache_control: None
+      )
+      (db_out, st_out, tmsg, [])
+  end
+end
+
 fn dispatch_single_tool(
   db0: Db,
   st0: LoopState,
@@ -704,6 +1204,48 @@ fn dispatch_single_tool(
       "args_preview": Json.String(truncate_preview(tc.arguments_json, 120))
     })
   )
+  case st.allowed_tools
+    Some(allow) if not allow.contains?(tc.name):
+      msg = "tool '#{tc.name}' is not allowed in scoped delegation (allowed: #{allow.join(", ")})"
+      (db_r, st_r, tr_r) = record_shaped_tool_output(
+        db,
+        st,
+        tc,
+        msg,
+        "error",
+        true,
+        false,
+        vault,
+        now
+      )
+      SseBus.emit(
+        bus,
+        "session:#{st_r.session_id}",
+        "mosh.tool.done",
+        Json.Object({
+          "session_id": Json.String(st_r.session_id),
+          "step": Json.int(step_idx),
+          "call_id": Json.String(tc.id),
+          "name": Json.String(tc.name),
+          "ok": Json.Boolean(false),
+          "tainted": Json.Boolean(false),
+          "summary": Json.String(truncate_preview(tr_r.output, 140))
+        })
+      )
+      tmsg_r = TurnMessage(
+        role: Tool,
+        text: tr_r.output,
+        tool_calls: [],
+        tool_result: Some(tr_r),
+        tainted?: false,
+        cache_control: None
+      )
+      return (db_r, st_r, tmsg_r, [])
+    Some(_) | None: Unit
+  end
+  if tc.name == "delegate"
+    return dispatch_delegate_tool(db, st, tc, files, cmd, net, vault, bus, step_idx, now)
+  end
   outcome = Tools.execute_tool_call_v3(
     db,
     st.session_id,
@@ -1012,12 +1554,14 @@ fn run_step_internal(
 
   spec = Client.choose_model(st.config, sub_task?)
   rate = Pricing.catalog_price(spec.provider, spec.model_id)
+  schemas = filtered_tool_schemas(st.allowed_tools)
+  schemas_txt = schemas_canonical_for(st.allowed_tools)
   verdict = CachePhysics.evaluate_turn_budget(
     st.spent_usd,
     st.config.max_cost_usd,
     st.anchor,
     st.system_prompt,
-    Tools.tool_schemas_canonical_text(),
+    schemas_txt,
     chars_in_messages(st.messages),
     rate
   )
@@ -1038,7 +1582,6 @@ fn run_step_internal(
     CacheMissWarning(reason: _, estimated_miss_cost_usd: _): Unit
   end
 
-  schemas = Tools.tool_schemas_json()
   cancel_p = Schema.cancel_flag_path(st.session_id)
   case Client.complete_turn_cancellable(
     net,
@@ -1540,4 +2083,110 @@ fn run_world_scoped_turn(
     _rm1 = root_files.remove(ws_db_path)
   end
   (st_end, out)
+end
+
+## HTTP/worker entrypoint (`POST /api/sessions/:id/delegations`): prepares a scoped child
+## delegation under `parent_session_id`, executes it concurrently-safely, and completes record.
+fn run_delegated_child_api(
+  files: Files,
+  cmd: Command,
+  net: Network,
+  vault: Capseal.Vault,
+  bus: SseBus.Publisher,
+  mosh_bin: Text,
+  parent_session_id: Text,
+  del_id: Text,
+  raw_role: Text,
+  task: Text,
+  isolated_world?: Bool,
+  requested_budget_opt: Option(Decimal),
+  max_steps: Int,
+  auto_approve?: Bool,
+  now: Time
+) : Result((DelegationRec, Text), Delegate.DelegateError)
+  db0 = try Schema.open_state(files, Schema.state_file_path, now).map_error(
+    fn(e) Delegate.DelLedgerErr(e) end
+  )
+  parent_meta = case Sessions.get_session(db0, parent_session_id)
+    Ok(Some(sm)): sm
+    Ok(None): return Error(Delegate.DelNotFound(id: parent_session_id))
+    Error(se): return Error(Delegate.DelSessionErr(se))
+  end
+  var rlm_spent = 0.to_decimal
+  case Table.scan(Ledger.store(db0), Schema.rlm_queries_table(), None, None, 0)
+    Ok(rows):
+      for pair in rows
+        if pair.1.parent_session_id == parent_session_id
+          rlm_spent += pair.1.cost_usd
+        end
+      end
+    Error(_): Unit
+  end
+  existing_dels = try Delegate.list_delegations(db0, parent_session_id)
+  var del_spent = 0.to_decimal
+  for drec in existing_dels
+    del_spent += drec.cost_usd
+  end
+  parent_spent = parent_meta.total_cost_usd + rlm_spent + del_spent
+
+  (db1, del_rec, ws_opt) = try Delegate.prepare_delegation(
+    db0,
+    files,
+    cmd,
+    del_id,
+    parent_session_id,
+    parent_meta.config,
+    parent_spent,
+    0,
+    raw_role,
+    task,
+    isolated_world?,
+    requested_budget_opt,
+    now
+  )
+  SseBus.emit(bus, "session:#{parent_session_id}", "mosh.delegation.started", del_rec.to_json)
+
+  dres = execute_delegated_child(
+    db1,
+    del_rec,
+    parent_meta.config,
+    ws_opt,
+    files,
+    cmd,
+    net,
+    vault,
+    bus,
+    mosh_bin,
+    max_steps,
+    auto_approve?,
+    now
+  )
+  (status_txt, raw_sum, _err?) = outcome_to_delegation_summary(
+    dres.outcome,
+    max_steps,
+    dres.tainted?
+  )
+  clean_sum = Capseal.redact_secrets(vault, raw_sum)
+  if dres.tainted?
+    case Schema.open_state(files, Schema.state_file_path, now)
+      Ok(fresh_db): _t = Taint.record_untrusted(
+        fresh_db,
+        parent_session_id,
+        "delegate:#{del_rec.id}",
+        now
+      )
+      Error(_): Unit
+    end
+  end
+  final_rec = try Delegate.complete_delegation_locked(
+    files,
+    del_rec.id,
+    status_txt,
+    clean_sum,
+    dres.child_st.spent_usd,
+    dres.tainted?,
+    now
+  )
+  SseBus.emit(bus, "session:#{parent_session_id}", "mosh.delegation.completed", final_rec.to_json)
+  Ok((final_rec, dres.diff_note))
 end

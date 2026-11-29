@@ -3,8 +3,8 @@
 use serde_json::Value;
 
 use crate::client::{
-    CompleteReplyDto, McpServerDto, SessionMessageDto, SessionSummary, SpeculationDto,
-    TurnEventDto, WorldDto,
+    CompleteReplyDto, DelegationDto, McpServerDto, SessionMessageDto, SessionSummary,
+    SpeculationDto, TurnEventDto, WorldDto,
 };
 use crate::sse::SseFrame;
 
@@ -110,7 +110,7 @@ pub struct CompletionState {
     pub selected: usize,
 }
 
-const SLASH_COMMANDS: [(&str, &str); 14] = [
+const SLASH_COMMANDS: [(&str, &str); 15] = [
     ("/help", "Show keybindings and slash commands"),
     (
         "/diff",
@@ -119,6 +119,10 @@ const SLASH_COMMANDS: [(&str, &str); 14] = [
     ("/status", "Show compact git working tree status"),
     ("/compact", "Fold older completed turns with 0-LLM Folio"),
     ("/cost", "Show exact USD cost & KV cache savings breakdown"),
+    (
+        "/delegations",
+        "Inspect child sub-agent delegation tree and budgets",
+    ),
     (
         "/speculate",
         "Run parallel speculative branches (/speculate <task>)",
@@ -213,6 +217,8 @@ pub struct AppState {
     pub completion: Option<CompletionState>,
     /// Latest coordinated `/speculate` run status for this session.
     pub active_speculation: Option<SpeculationDto>,
+    /// Scoped child sub-agent delegations for this session.
+    pub delegations: Vec<DelegationDto>,
     /// Active UI focus panel.
     pub focus: ActivePanel,
     /// Non-blocking status notification line.
@@ -258,6 +264,7 @@ impl AppState {
             mcp_modal: None,
             completion: None,
             active_speculation: None,
+            delegations: Vec::new(),
             focus: ActivePanel::Input,
             status_line: "Enter=send | Esc=cancel | /help /diff /cost /compact /speculate /mcp"
                 .to_string(),
@@ -598,6 +605,18 @@ impl AppState {
         (row, col)
     }
 
+    /// Inserts or updates a child delegation record cleanly in insertion order.
+    pub fn upsert_delegation(&mut self, del: DelegationDto) {
+        if del.tainted {
+            self.tainted = true;
+        }
+        if let Some(existing) = self.delegations.iter_mut().find(|d| d.id == del.id) {
+            *existing = del;
+        } else {
+            self.delegations.push(del);
+        }
+    }
+
     /// Merges a received `TurnEventDto` idempotently (updating monotonic taint flag).
     pub fn push_event(&mut self, ev: TurnEventDto) {
         if ev.tainted {
@@ -815,6 +834,19 @@ impl AppState {
                     } else {
                         format!("Speculate {wid}: {st}")
                     };
+                }
+            }
+            Some("mosh.delegation.started") => {
+                if let Ok(del) = serde_json::from_str::<DelegationDto>(&frame.data) {
+                    self.status_line = format!("Delegated {} ({})", del.role, del.id);
+                    self.upsert_delegation(del);
+                }
+            }
+            Some("mosh.delegation.completed") => {
+                if let Ok(del) = serde_json::from_str::<DelegationDto>(&frame.data) {
+                    self.status_line =
+                        format!("Delegation {} [{} | ${}]", del.id, del.status, del.cost_usd);
+                    self.upsert_delegation(del);
                 }
             }
             Some("mosh.turn.done") => {
